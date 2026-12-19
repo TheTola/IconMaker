@@ -20,6 +20,7 @@ import json
 import math
 import os
 import re
+import stat
 import tempfile
 import time
 from contextlib import contextmanager
@@ -33,12 +34,14 @@ from PIL import Image, UnidentifiedImageError
 from GenName import (
     MAX_NAME_LEN,
     copy_into_archive_storage_strict,
+    move_file_without_overwrite,
     move_within_archive_storage_strict,
     canonical_key,
     sanitize_piece,
     validate_archive_image_filename,
 )
 from GenFolderIcons import is_folder_icon_metadata
+from GeneratedImageInfo import delete_record, move_record, record_archive_addition
 
 
 @dataclass(frozen=True)
@@ -91,6 +94,7 @@ __all__ = [
     "quality_range",
     "quality_preset_sizes",
     "find_images",
+    "render_ico_frames",
     "make_ico",
     "unique_path",
     "normalize_archive_source_images",
@@ -343,7 +347,8 @@ def _icon_target_for_image(
         base = Path(images_dir) if images_dir is not None else Path(ICON_IMAGES_DIR)
         icons = Path(icons_dir) if icons_dir is not None else Path(ICONS_DIR)
 
-    rel_parent = img.relative_to(base).parent
+    absolute_image = Path(os.path.abspath(img))
+    rel_parent = absolute_image.relative_to(os.path.abspath(base)).parent
     if icon_names is None:
         try:
             siblings = [path for path in img.parent.iterdir() if _is_image_file(path)]
@@ -690,7 +695,8 @@ def _render_sparse_svg_frame(
 
 
 def _svg_frames(
-    svg_path: Path, sizes: Sequence[int], *, content_scale: float, keep_alpha: bool
+    svg_path: Path, sizes: Sequence[int], *, content_scale: float, keep_alpha: bool,
+    export_max_size: int | None = None,
 ) -> List[Image.Image]:
     source_width, source_height = _svg_intrinsic_size(svg_path)
     reference_side = 1024
@@ -701,14 +707,15 @@ def _svg_frames(
     reference = _load_svg_to_rgba(svg_path, reference_size)
     bounds = reference.getchannel("A").getbbox() or (0, 0, *reference_size)
     content_side = max(bounds[2] - bounds[0], bounds[3] - bounds[1])
-    use_clipped_renderer = (
-        max(reference_size) * max(64, max(sizes) * 4) / content_side > 4096
-    )
+    largest_size = max(sizes) if export_max_size is None else export_max_size
+    reference_extent = max(reference_size)
+    use_clipped_renderer = reference_extent * max(64, largest_size * 4) / content_side > 4096
     frames = []
     for size in sizes:
         # Render the vector anew for each frame, with at least four samples per
         # output pixel across the visible artwork.
-        if use_clipped_renderer:
+        samples = max(64, size * 4)
+        if use_clipped_renderer or reference_extent * samples / content_side > 4096:
             # Draw into the cropped viewport instead of allocating a huge
             # image for a mostly transparent SVG viewBox.
             frames.append(_render_sparse_svg_frame(
@@ -716,7 +723,7 @@ def _svg_frames(
                 content_scale=content_scale, keep_alpha=keep_alpha,
             ))
             continue
-        render_scale = max(64, size * 4) / content_side
+        render_scale = samples / content_side
         render_size = (
             max(1, math.ceil(reference_size[0] * render_scale)),
             max(1, math.ceil(reference_size[1] * render_scale)),
@@ -798,7 +805,7 @@ def _resolve_output_target(
 
 @contextmanager
 def _icon_output_lock(out_path: Path):
-    """Serialize writes to one icon across the UI and tray processes."""
+    """Serialize icon output and quarantine updates across Windows processes."""
     if os.name != "nt":
         yield
         return
@@ -834,9 +841,42 @@ def _icon_output_lock(out_path: Path):
         kernel32.CloseHandle(handle)
 
 
-def _commit_icon_output(temporary_path: Path, out_path: Path, overwrite: bool) -> str:
+def _icon_is_current(out_path: Path, source_mtime_ns: int) -> bool:
+    try:
+        output_stat = out_path.stat()
+    except FileNotFoundError:
+        return False
+    return (
+        stat.S_ISREG(output_stat.st_mode)
+        and output_stat.st_size > 0
+        and output_stat.st_mtime_ns >= source_mtime_ns
+    )
+
+
+def _commit_icon_output(
+    temporary_path: Path,
+    out_path: Path,
+    overwrite: bool,
+    *,
+    src: Path,
+    source_stat: os.stat_result | None,
+) -> str:
     with _icon_output_lock(out_path):
-        if out_path.exists():
+        if source_stat is not None:
+            current = src.stat()
+            if (
+                not os.path.samestat(current, source_stat)
+                or current.st_mtime_ns != source_stat.st_mtime_ns
+                or current.st_size != source_stat.st_size
+            ):
+                raise OSError(f"Source changed during conversion: {src}")
+            if _icon_is_current(out_path, source_stat.st_mtime_ns):
+                return "up to date"
+
+            temporary_stat = temporary_path.stat()
+            if temporary_stat.st_mtime_ns < source_stat.st_mtime_ns:
+                os.utime(temporary_path, ns=(temporary_stat.st_atime_ns, source_stat.st_mtime_ns))
+        elif out_path.exists():
             if not overwrite:
                 return "exists"
             try:
@@ -864,6 +904,35 @@ def _commit_icon_output(temporary_path: Path, out_path: Path, overwrite: bool) -
         ) from last_error
 
 
+def render_ico_frames(
+    src: Path,
+    sizes: Sequence[int],
+    *,
+    keep_alpha: bool = True,
+    padding_mode: str = "None",
+    export_max_size: int | None = None,
+) -> List[Image.Image]:
+    """Render normalized ICO sizes without writing a file.
+
+    A preview can supply the largest export size so sparse SVGs use the same
+    renderer as the export, even when only a subset of frames is requested.
+    """
+    if not sizes:
+        return []
+    src = Path(src)
+    content_scale = PADDING_PRESETS[normalize_padding_mode(padding_mode)]
+    if src.suffix.lower() == ".svg":
+        return _svg_frames(
+            src, sizes, content_scale=content_scale, keep_alpha=keep_alpha,
+            export_max_size=export_max_size,
+        )
+
+    trimmed = _autocrop_alpha(_load_image_any(src).convert("RGBA"))
+    pad = _pad_to_square_rgba if keep_alpha else _pad_to_square_rgb
+    working = pad(trimmed, content_scale=content_scale)
+    return [working.resize((size, size), Image.LANCZOS) for size in sizes]
+
+
 def make_ico(
     src: Path,
     outdir: Path,
@@ -871,49 +940,51 @@ def make_ico(
     sizes: Optional[Sequence[int]] = None,
     suffix: str = "",
     overwrite: bool = True,
+    refresh_stale: bool = False,
     keep_alpha: bool = True,
     autocrop: bool = False,
     padding_mode: str = "None",
     logfn: Callable[[str], None] | None = None,
 ) -> Tuple[bool, str]:
-    src = Path(src)
-    if not src.exists() or not src.is_file():
-        return False, f"ERR: Source does not exist: {src}"
+    def fail(message: str) -> Tuple[bool, str]:
+        _safe_log(logfn, message)
+        return False, message
 
+    src = Path(src)
     out_dir, out_path = _resolve_output_target(Path(outdir), src=src, suffix=suffix)
+    source_stat = None
+
+    try:
+        if not src.is_file():
+            return fail(f"ERR: Source does not exist: {src}")
+        if not overwrite:
+            if refresh_stale:
+                source_stat = src.stat()
+                if _icon_is_current(out_path, source_stat.st_mtime_ns):
+                    return True, f"SKIP: {src.name} -> {out_path.name} (up to date)"
+            elif out_path.exists():
+                return True, f"SKIP: {src.name} -> {out_path.name} (exists)"
+    except OSError as e:
+        return fail(f"ERR: Cannot check {src} or {out_path}: {e}")
 
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
     except Exception as e:
-        return False, f"ERR: Cannot create output directory {out_dir}: {e}"
-
-    if out_path.exists() and not overwrite:
-        return True, f"SKIP: {src.name} -> {out_path.name} (exists)"
+        return fail(f"ERR: Cannot create output directory {out_dir}: {e}")
 
     sizes_to_use = _normalize_ico_sizes(sizes)
     if not sizes_to_use:
-        return False, f"ERR: No valid sizes for {src.name}"
-
-    content_scale = PADDING_PRESETS[normalize_padding_mode(padding_mode)]
+        return fail(f"ERR: No valid sizes for {src.name}")
 
     # Keep the autocrop argument for existing callers; transparent trimming is unconditional.
     try:
-        if src.suffix.lower() == ".svg":
-            frames = _svg_frames(
-                src, sizes_to_use, content_scale=content_scale, keep_alpha=keep_alpha
-            )
-        else:
-            original = _load_image_any(src)
-            trimmed = _autocrop_alpha(original.convert("RGBA"))
-            if keep_alpha:
-                working = _pad_to_square_rgba(trimmed, content_scale=content_scale)
-            else:
-                working = _pad_to_square_rgb(trimmed, content_scale=content_scale)
-            frames = [working.resize((size, size), Image.LANCZOS) for size in sizes_to_use]
+        frames = render_ico_frames(
+            src, sizes_to_use, keep_alpha=keep_alpha, padding_mode=padding_mode,
+        )
     except UnidentifiedImageError as e:
-        return False, f"ERR: Unrecognized image file {src.name}: {e}"
+        return fail(f"ERR: Unrecognized image file {src.name}: {e}")
     except Exception as e:
-        return False, f"ERR: Failed to prepare {src.name}: {type(e).__name__}: {e}"
+        return fail(f"ERR: Failed to prepare {src.name}: {type(e).__name__}: {e}")
 
     temporary_path: Path | None = None
     try:
@@ -939,7 +1010,9 @@ def make_ico(
             raise RuntimeError(
                 f"ICO frames differ from requested sizes: {actual_sizes} != {sizes_to_use}"
             )
-        commit_status = _commit_icon_output(temporary_path, out_path, overwrite)
+        commit_status = _commit_icon_output(
+            temporary_path, out_path, overwrite, src=src, source_stat=source_stat
+        )
         if commit_status != "written":
             msg = f"SKIP: {src.name} -> {out_path.name} ({commit_status})"
             _safe_log(logfn, msg)
@@ -954,9 +1027,7 @@ def make_ico(
         return True, msg
 
     except Exception as e:
-        msg = f"ERR: Failed to write {out_path.name}: {type(e).__name__}: {e}"
-        _safe_log(logfn, msg)
-        return False, msg
+        return fail(f"ERR: Failed to write {out_path.name}: {type(e).__name__}: {e}")
     finally:
         if temporary_path is not None:
             try:
@@ -968,6 +1039,13 @@ def make_ico(
 # =========================
 # Archive source management (Icon Images)
 # =========================
+def _move_archive_record(source: Path, destination: Path, logfn: Callable[[str], None] | None) -> None:
+    try:
+        move_record(source, destination)
+    except (OSError, ValueError) as exc:
+        _safe_log(logfn, f"Could not move Archive metadata for {source.name}: {exc}")
+
+
 def reconcile_archive_image_copies(
     *,
     paths: EnginePaths,
@@ -1016,6 +1094,7 @@ def reconcile_archive_image_copies(
                     try:
                         if not target.exists():
                             source.rename(target)
+                            _move_archive_record(source, target, logfn)
                             copies = [(rank, path) for rank, path in copies if path != source]
                             names.add(base_name)
                             renamed += 1
@@ -1034,6 +1113,11 @@ def reconcile_archive_image_copies(
                         pass
                     except OSError as exc:
                         _safe_log(logfn, f"Copy deletion failed for {source}: {exc}")
+                        continue
+                    try:
+                        delete_record(source)
+                    except OSError as exc:
+                        _safe_log(logfn, f"Could not remove Archive metadata for {source.name}: {exc}")
 
     return renamed, deleted
 
@@ -1077,6 +1161,7 @@ def normalize_archive_source_images(
             p,
             p.parent,
             logfn=logfn,
+            on_moved=lambda source, destination: _move_archive_record(source, destination, logfn),
         )
         if dst is None:
             continue
@@ -1130,6 +1215,7 @@ def mirror_copy_to_archive_sources(
         src,
         _archive_import_target_dir(src, paths=paths, source_root=source_root),
         logfn=logfn,
+        on_added=record_archive_addition,
     )
 
     if col is not None:
@@ -1150,6 +1236,7 @@ def mirror_copy_to_archive_sources(
                     continue
                 copied, retry_collision = copy_into_archive_storage_strict(
                     src, candidate.parent, target_name=candidate.name, logfn=logfn,
+                    on_added=record_archive_addition,
                 )
                 if retry_collision is None:
                     return copied
@@ -1172,6 +1259,7 @@ def mirror_copy_to_archive_sources_ex(
         _archive_import_target_dir(Path(src), paths=paths, source_root=source_root),
         logfn=logfn,
         target_name=target_name,
+        on_added=record_archive_addition,
     )
     if col is not None:
         return dst, "collision"
@@ -1191,7 +1279,6 @@ def list_missing_icon_tasks(
     """
     Return (source image, target icon) tasks only for missing ICO files.
 
-    Background scans must not recreate older icons using later settings.
     The Icons tree mirrors the relative structure of Icon Images.
     """
     if paths is not None:
@@ -1232,6 +1319,7 @@ def convert_many(
     sizes: Sequence[int],
     suffix: str = "",
     overwrite: bool = True,
+    refresh_stale: bool = False,
     keep_alpha: bool = True,
     autocrop: bool = False,
     padding_mode: str = "None",
@@ -1253,6 +1341,7 @@ def convert_many(
                 sizes=sizes,
                 suffix=suffix,
                 overwrite=overwrite,
+                refresh_stale=refresh_stale,
                 keep_alpha=keep_alpha,
                 autocrop=autocrop,
                 padding_mode=padding_mode,
@@ -1277,6 +1366,7 @@ def _scan_counts_only(
     *,
     paths: EnginePaths | None = None,
     overwrite: bool,
+    refresh_stale: bool,
     sizes: Sequence[int],
     padding_mode: str,
     autocrop: bool,
@@ -1288,9 +1378,9 @@ def _scan_counts_only(
 
     images = _iter_archive_source_images(paths=paths, recursive=True)
     scanned = len(images)
-    icon_names = _icon_names_for_images(images)
 
-    if overwrite:
+    if overwrite or refresh_stale:
+        icon_names = _icon_names_for_images(images)
         tasks: List[Tuple[Path, Path]] = []
         for img in images:
             out = _icon_target_for_image(img, paths=paths, suffix=suffix, icon_names=icon_names)
@@ -1301,12 +1391,12 @@ def _scan_counts_only(
             suffix=suffix,
         )
 
-    # In no-overwrite mode, tasks contains only missing icons.
     ok, _skipped, failed = convert_many(
         tasks,
         sizes=_normalize_sizes(list(sizes)),
         suffix=suffix,
         overwrite=overwrite,
+        refresh_stale=refresh_stale,
         keep_alpha=keep_alpha,
         autocrop=autocrop,
         padding_mode=padding_mode,
@@ -1379,7 +1469,7 @@ def remove_orphan_icons(
         try:
             if _is_under(ico, orphan_dir):
                 continue
-            if is_folder_icon_metadata(ico):
+            if is_folder_icon_metadata(ico) or ico.is_symlink() or not ico.is_file():
                 continue
 
             rel = ico.relative_to(icons_dir)
@@ -1390,9 +1480,11 @@ def remove_orphan_icons(
                 continue
 
             if action == "quarantine":
-                target = unique_path(orphan_dir / rel)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                ico.replace(target)
+                destination = orphan_dir / rel
+                with _icon_output_lock(destination.parent):
+                    target = unique_path(destination)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    move_file_without_overwrite(ico, target)
                 _safe_log(logfn, f"Orphan: moved {ico} -> {target}")
             else:
                 ico.unlink(missing_ok=True)
@@ -1419,6 +1511,7 @@ def _scan_archive_sources_and_convert_impl(
     *,
     sizes: Optional[Sequence[int]] = None,
     overwrite: bool = True,
+    refresh_stale: bool = False,
     keep_alpha: bool = True,
     autocrop: bool = False,
     paths: EnginePaths | None = None,
@@ -1444,6 +1537,7 @@ def _scan_archive_sources_and_convert_impl(
     scanned, converted, errors = _scan_counts_only(
         paths=paths,
         overwrite=overwrite,
+        refresh_stale=refresh_stale,
         sizes=_normalize_sizes(list(sizes) if sizes else DEFAULT_SIZES),
         padding_mode=padding_mode,
         autocrop=autocrop,
@@ -1488,6 +1582,7 @@ def scan_archive_sources_and_convert(
     paths: EnginePaths | None = None,
     sizes: Optional[Sequence[int]] = None,
     overwrite: bool = True,
+    refresh_stale: bool = False,
     keep_alpha: bool = True,
     autocrop: bool = False,
     padding_mode: str = "None",
@@ -1497,11 +1592,13 @@ def scan_archive_sources_and_convert(
     logfn: Callable[[str], None] | None = None,
     progress_cb: ProgressCB | None = None,
 ) -> ScanReport:
+    """Scan the archive. When overwrite is disabled, refresh_stale updates older icons."""
     try:
         return _scan_archive_sources_and_convert_impl(
             paths=paths,
             sizes=sizes,
             overwrite=overwrite,
+            refresh_stale=refresh_stale,
             keep_alpha=keep_alpha,
             autocrop=autocrop,
             padding_mode=padding_mode,

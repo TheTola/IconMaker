@@ -18,49 +18,45 @@ TITLE_BAR_CSS = r"""
         #AppTitleBar {
             border-radius: 14px;
             background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-                stop:0 #10243e, stop:0.5 #151b3a, stop:1 #291530);
-            border: 1px solid #34445f;
-            border-bottom: 1px solid #2f8096;
-        }
-        #AppTitleBar[nativeChrome="true"] {
-            border-radius: 14px;
-            background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-                stop:0 #10243e, stop:0.5 #151b3a, stop:1 #291530);
-            border: 1px solid #34445f;
-            border-bottom: 1px solid #2f8096;
+                stop:0 rgba(16,24,39,0.80), stop:0.65 rgba(11,20,35,0.29),
+                stop:1 rgba(16,24,39,0.62));
+            border: 1px solid rgba(75,164,203,0.42);
         }
         #TitleBarBrand { background: transparent; }
         #ChooserTitle { color: #dbe5f2; font-size: 15px; font-weight: 600; }
-        QPushButton#TitleBarNavButton {
+        QPushButton#TitleBarNavButton,
+        QToolButton#WindowControl,
+        QToolButton#WindowCloseControl {
             border-radius: 9px;
-            padding: 3px 12px;
-            background-color: #168daf;
-            border: 1px solid #6bd7ec;
-            color: #fdfefe;
-            font-size: 17px;
+            border: 1px solid rgba(75, 164, 203, 0.46);
+            background-color: #173745;
+            color: #e3ebf5;
             font-weight: 600;
         }
-        QPushButton#TitleBarNavButton:hover {
-            border-color: #8be7f3;
-            background-color: #116c8c;
+        QPushButton#TitleBarNavButton {
+            padding: 3px 12px;
+            font-size: 17px;
         }
         QToolButton#WindowControl, QToolButton#WindowCloseControl {
-            border-radius: 9px;
-            border: 1px solid #6bd7ec;
-            background-color: #168daf;
-            color: #fdfefe;
             font-size: 14px;
-            font-weight: 600;
         }
-        QToolButton#WindowControl:hover, QToolButton#WindowCloseControl:hover {
-            border-color: #8be7f3;
-            background-color: #116c8c;
+        QPushButton#TitleBarNavButton:hover, QPushButton#TitleBarNavButton:focus,
+        QToolButton#WindowControl:hover, QToolButton#WindowControl:focus,
+        QToolButton#WindowCloseControl:hover, QToolButton#WindowCloseControl:focus {
+            border-color: #36c9e8;
+            background-color: #264359;
+        }
+        QToolButton#WindowCloseControl:hover {
+            background-color: #ffadad;
+            border-color: #ffadad;
+            color: #071b26;
         }
 """
 
 
 class CustomTitleBar(QtWidgets.QFrame):
-    def __init__(self, parent=None, *, native_window_controls: bool = False, chooser_title: str | None = None):
+    def __init__(self, parent=None, *, native_window_controls: bool = False, chooser_title: str | None = None,
+                 resizable: bool = False):
         super().__init__(parent)
         self.setObjectName("AppTitleBar")
         self._native_window_controls = native_window_controls
@@ -106,7 +102,7 @@ class CustomTitleBar(QtWidgets.QFrame):
         self.btn_max: QtWidgets.QToolButton | None = None
         self.btn_close: QtWidgets.QToolButton | None = None
         if not native_window_controls:
-            if chooser_title is None:
+            if chooser_title is None or resizable:
                 layout.addSpacing(12)
                 self.btn_min = QtWidgets.QToolButton()
                 self.btn_min.setObjectName("WindowControl")
@@ -147,11 +143,27 @@ class CustomTitleBar(QtWidgets.QFrame):
             brand_pixmap = QtGui.QPixmap(str(APP_BRANDING_IMAGE_PATH))
         if light and brand_pixmap.size() == QtCore.QSize(1672, 941):
             brand_pixmap = brand_pixmap.copy(LIGHT_BRANDING_CONTENT_RECT)
-        if brand_pixmap.isNull():
+        self._brand_pixmap = brand_pixmap
+        self._fit_branding()
+
+    def set_workspace_height(self, height: int) -> None:
+        if height == self.height():
+            return
+        self.setFixedHeight(height)
+        self.brand_label.setFixedSize(round(264 * height / 72), height - 10)
+        self._fit_branding()
+        control = max(32, round(38 * height / 72))
+        self.btn_nav.setFixedHeight(control)
+        for button in (self.btn_min, self.btn_max, self.btn_close):
+            if button is not None:
+                button.setFixedSize(round(43 * control / 38), control)
+
+    def _fit_branding(self) -> None:
+        if self._brand_pixmap.isNull():
             self.brand_label.clear()
             return
         self.brand_label.setPixmap(
-            brand_pixmap.scaled(
+            self._brand_pixmap.scaled(
                 self.brand_label.size(),
                 QtCore.Qt.KeepAspectRatio,
                 QtCore.Qt.SmoothTransformation,

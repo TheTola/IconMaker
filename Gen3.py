@@ -149,8 +149,13 @@ class TrayScanWorker(QtCore.QObject):
             self.failed.emit(f"{type(exc).__name__}: {exc}")
 
 
-def scan_and_convert(*, autocrop: bool = False, padding_mode: str | None = None) -> ScanResult:
-    paths = _current_engine_paths()
+def scan_and_convert(
+    *,
+    autocrop: bool = False,
+    padding_mode: str | None = None,
+    paths: EnginePaths | None = None,
+) -> ScanResult:
+    paths = paths if paths is not None else _current_engine_paths()
     settings = _qsettings()
     selected_padding = eng.normalize_padding_mode(
         padding_mode if padding_mode is not None else settings.value("last_padding", "None")
@@ -192,13 +197,14 @@ def scan_and_convert(*, autocrop: bool = False, padding_mode: str | None = None)
         paths=paths,
         sizes=selected_sizes,
         overwrite=False,
+        refresh_stale=True,
         autocrop=autocrop,
         padding_mode=selected_padding,
         remove_orphans=True,
-        orphan_action="delete",
+        orphan_action="quarantine",
         logfn=_log,
     )
-    archive_errors = report.errors
+    archive_errors = report.errors + cleanup.failed_files
     if (
         promoted
         or cleanup.moved_images
@@ -257,6 +263,7 @@ class TrayAgent(QtWidgets.QSystemTrayIcon):
         self._debounce.setInterval(1200)
         self._debounce.timeout.connect(self._scan_now)
         self.watcher = QtCore.QFileSystemWatcher(self)
+        self.watcher.directoryChanged.connect(lambda *_: self._debounce.start())
         self._periodic = QtCore.QTimer(self)
         self._periodic.setInterval(SCAN_INTERVAL_MS)
         self._periodic.timeout.connect(self._scan_now)
@@ -280,16 +287,11 @@ class TrayAgent(QtWidgets.QSystemTrayIcon):
                 self.watcher.removePaths(old_dirs)
         except Exception:
             pass
-        try:
-            self.watcher.directoryChanged.disconnect()
-        except Exception:
-            pass
         if paths:
             try:
                 self.watcher.addPaths(paths)
             except Exception as exc:
                 _log(f"Watcher error: {type(exc).__name__}: {exc}", level="error")
-        self.watcher.directoryChanged.connect(lambda *_: self._debounce.start())
 
     def _scan_now(self) -> None:
         if self._quit_requested:
@@ -352,14 +354,13 @@ class TrayAgent(QtWidgets.QSystemTrayIcon):
                 or result.deleted_orphans
                 or result.mirrored_into_archive
                 or result.moved_from_icons
-                or result.deleted_from_icons
             )
         ):
             self.showMessage(
                 APP_DISPLAY_NAME,
                 f"Imported: {result.mirrored_into_archive + result.moved_from_icons}   "
                 f"Converted: {result.converted}   "
-                f"Deleted: {result.deleted_orphans + result.deleted_from_icons}",
+                f"Quarantined: {result.deleted_orphans}",
                 QtWidgets.QSystemTrayIcon.Information,
                 2500,
             )

@@ -8,8 +8,35 @@ from typing import Callable
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from AppIdentity import APP_NAME, APP_ORG
-from AppTheme import theme_css, theme_manager
+from AppTheme import theme_manager
 from GenSignInState import SIGN_IN_PROVIDERS, set_sign_in_status, sign_in_status
+
+
+def _sign_in_style() -> str:
+    c = theme_manager().colors
+    return f"""
+        QWidget#SignInPanel, QWidget#SignInSiteWindow {{ background: {c.window}; color: {c.text}; }}
+        QLabel#SignInSiteTitle {{ color: {c.text}; font-size: 15pt; font-weight: 650; }}
+        QLabel#SignInTitle {{ color: {c.text}; font-size: 18pt; font-weight: 650; }}
+        QToolButton#SignInClose {{
+            background: {c.raised}; color: {c.text}; border: 1px solid {c.border};
+            border-radius: 8px; font-size: 18pt;
+        }}
+        QToolButton#SignInClose:hover, QToolButton#SignInClose:focus {{
+            background: {c.accent_soft}; border-color: {c.accent};
+        }}
+        QPushButton#SignInProvider {{
+            background: {c.panel}; color: {c.text}; border: 1px solid {c.border};
+            border-radius: 9px; padding: 5px; text-align: center;
+        }}
+        QPushButton#SignInProvider:hover {{ background: {c.raised}; border-color: {c.accent}; }}
+        QPushButton#SignInProvider:checked {{ background: {c.accent_soft}; border-color: {c.accent}; }}
+        QPushButton#SignInProvider[signedIn="true"] {{
+            background: {c.selection}; color: {c.selection_text}; border-color: {c.border_strong}; font-weight: 600;
+        }}
+        QPushButton#SignInProvider[signedIn="true"]:checked {{ border-color: {c.accent_hover}; }}
+        QPushButton#SignInProvider:focus {{ border-color: {c.accent_hover}; }}
+    """
 
 
 class _DragHeader(QtWidgets.QWidget):
@@ -60,12 +87,7 @@ class _SignInSiteWindow(QtWidgets.QWidget):
         theme_manager().changed.connect(self._apply_theme)
 
     def _apply_theme(self, *_args) -> None:
-        self.setStyleSheet(theme_css("""
-            QWidget#SignInSiteWindow { background: #080d19; color: #dbe5f2; }
-            QLabel#SignInSiteTitle { color: #e9f2fb; font-size: 15pt; font-weight: 650; }
-            QToolButton#SignInClose { color: #fdfefe; background: #168daf; border: 1px solid #6bd7ec; border-radius: 8px; font-size: 18pt; }
-            QToolButton#SignInClose:hover { background: #116c8c; border-color: #8be7f3; }
-        """))
+        self.setStyleSheet(_sign_in_style())
 
 
 class SignInPanel(QtWidgets.QWidget):
@@ -136,17 +158,7 @@ class SignInPanel(QtWidgets.QWidget):
         theme_manager().changed.connect(self._apply_theme)
 
     def _apply_theme(self, *_args) -> None:
-        self.setStyleSheet(theme_css("""
-            QWidget#SignInPanel { background: #080d19; color: #dbe5f2; }
-            QLabel#SignInTitle { color: #e9f2fb; font-size: 18pt; font-weight: 650; }
-            QPushButton#SignInProvider { background: #101827; color: #dbe5f2; border: 1px solid #273348; border-radius: 9px; padding: 5px; text-align: center; }
-            QPushButton#SignInProvider:hover { background: #182b3d; border-color: #36c9e8; }
-            QPushButton#SignInProvider:checked { background: #193344; border-color: #36c9e8; }
-            QPushButton#SignInProvider[signedIn="true"] { background: #36c9e8; color: #080d19; border-color: #36c9e8; font-weight: 600; }
-            QPushButton#SignInProvider[signedIn="true"]:checked { border-color: #6bd7ec; }
-            QToolButton#SignInClose { color: #fdfefe; background: #168daf; border: 1px solid #6bd7ec; border-radius: 8px; font-size: 18pt; }
-            QToolButton#SignInClose:hover { background: #116c8c; border-color: #8be7f3; }
-        """))
+        self.setStyleSheet(_sign_in_style())
 
     def _update_button(self, name: str) -> None:
         status = sign_in_status(self._settings, name)

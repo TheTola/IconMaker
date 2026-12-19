@@ -8,6 +8,8 @@ import os
 import shutil
 import tempfile
 import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6 import QtCore, QtGui
@@ -15,6 +17,24 @@ from PySide6 import QtCore, QtGui
 from ImageGenerationBrief import codex_generation_request
 
 import GenLog
+
+
+_OPERATION_METHODS = {"account/login/start", "account/login/cancel", "thread/start", "turn/start", "turn/interrupt"}
+_ACCOUNT_METHODS = {"account/read", "modelProvider/capabilities/read"}
+_REQUEST_TIMEOUT_MS = 30_000
+_OPERATION_TIMEOUT_MS = 15 * 60_000
+
+
+@dataclass
+class _Request:
+    method: str
+    callback: Callable[[dict], None]
+    timer: QtCore.QTimer
+
+
+def _object(value: object) -> dict:
+    """Treat malformed or missing optional protocol objects as empty."""
+    return value if isinstance(value, dict) else {}
 
 
 def find_codex_executable() -> str | None:
@@ -46,7 +66,7 @@ class CodexImageService(QtCore.QObject):
 
     def __init__(self, parent: QtCore.QObject | None = None) -> None:
         super().__init__(parent)
-        self._workspace = tempfile.TemporaryDirectory(prefix="iconmaker-image-")
+        self._workspace = tempfile.TemporaryDirectory(prefix="iconmaker-image-", ignore_cleanup_errors=True)
         self._process = QtCore.QProcess(self)
         self._process.setProcessChannelMode(QtCore.QProcess.SeparateChannels)
         self._process.setWorkingDirectory(self._workspace.name)
@@ -56,13 +76,15 @@ class CodexImageService(QtCore.QObject):
         self._process.errorOccurred.connect(self._on_process_error)
         self._process.finished.connect(self._on_process_finished)
         self._buffer = bytearray()
-        self._callbacks: dict[int, object] = {}
-        self._request_timers: dict[int, QtCore.QTimer] = {}
+        self._requests: dict[int, _Request] = {}
+        self._operation_timer = QtCore.QTimer(self)
+        self._operation_timer.setSingleShot(True)
+        self._operation_timer.timeout.connect(self._on_operation_timeout)
         self._next_id = 1
         self._connected = False
         self._account_checked = False
+        self._account_refresh_pending = False
         self._auth_type: str | None = None
-        self._plan_type: str | None = None
         self._image_capability: bool | None = None
         self._capability_error = False
         self._capability_reason = ""
@@ -70,7 +92,9 @@ class CodexImageService(QtCore.QObject):
         self._login_id: str | None = None
         self._thread_id: str | None = None
         self._turn_id: str | None = None
+        self._early_events: list[tuple[str, dict]] = []
         self._image_path: Path | None = None
+        self._stored_image_ids: set[str] = set()
         self._reference_images: tuple[Path, ...] = ()
         self._image_failure: str | None = None
         self._cancel_requested = False
@@ -102,6 +126,14 @@ class CodexImageService(QtCore.QObject):
         return self.is_chatgpt_signed_in and self._image_capability is True
 
     def start(self) -> None:
+        if self._stopping or self.is_busy:
+            return
+        if self._connected:
+            self._read_account()
+            return
+        if self._process.state() != QtCore.QProcess.NotRunning:
+            return
+        self._disconnect_reported = False
         executable = find_codex_executable()
         if not executable:
             self.connectionChanged.emit("Codex CLI was not found. Install Codex or add codex to PATH.")
@@ -109,33 +141,48 @@ class CodexImageService(QtCore.QObject):
         self.connectionChanged.emit("Connecting to Codex...")
         self._process.start(executable, ["app-server", "--stdio"])
 
-    def _send(self, method: str, params: dict, callback=None) -> None:
+    def _send(self, method: str, params: dict, callback: Callable[[dict], None] | None = None) -> None:
+        if self._stopping or self._disconnect_reported:
+            return
         message: dict = {"method": method, "params": params}
         if callback is not None:
             request_id = self._next_id
             self._next_id += 1
             message["id"] = request_id
-            self._callbacks[request_id] = callback
             timer = QtCore.QTimer(self)
             timer.setSingleShot(True)
-            timer.timeout.connect(lambda current=request_id, name=method: self._on_request_timeout(current, name))
-            self._request_timers[request_id] = timer
-            timer.start(30_000)
-        self._process.write((json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8"))
+            timer.timeout.connect(lambda current=request_id: self._on_request_timeout(current))
+            self._requests[request_id] = _Request(method, callback, timer)
+            timer.start(_REQUEST_TIMEOUT_MS)
+        payload = (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8")
+        if self._process.write(payload) != len(payload):
+            self._disconnect("Sending a request to Codex failed.")
 
-    def _on_request_timeout(self, request_id: int, method: str) -> None:
-        callback = self._callbacks.pop(request_id, None)
-        timer = self._request_timers.pop(request_id, None)
-        if timer is not None:
-            timer.deleteLater()
-        if callback is None:
+    def _take_request(self, request_id: int) -> _Request | None:
+        request = self._requests.pop(request_id, None)
+        if request is not None:
+            request.timer.stop()
+            request.timer.deleteLater()
+        return request
+
+    def _discard_requests(self, methods: set[str] | None = None) -> None:
+        for request_id, request in list(self._requests.items()):
+            if methods is None or request.method in methods:
+                self._take_request(request_id)
+
+    def _on_request_timeout(self, request_id: int) -> None:
+        request = self._take_request(request_id)
+        if request is None:
             return
-        message = f"Codex did not respond to {method} within 30 seconds."
-        if method in {"turn/interrupt", "account/login/cancel"}:
-            self._finish_failure(f"{message} Cancellation was not confirmed; disconnecting Codex.")
-            self._process.kill()
+        if request.method in _OPERATION_METHODS:
+            self._on_operation_timeout()
         else:
-            callback({"error": {"message": message}})
+            request.callback({"error": {"message": f"Codex did not respond to {request.method} within 30 seconds."}})
+
+    def _on_operation_timeout(self) -> None:
+        if self.is_busy:
+            reason = "Cancellation was not confirmed." if self._cancel_requested else "The request timed out."
+            self._disconnect(f"Codex disconnected. {reason}")
 
     def _on_started(self) -> None:
         self._send(
@@ -146,33 +193,35 @@ class CodexImageService(QtCore.QObject):
 
     def _on_initialized(self, message: dict) -> None:
         if "error" in message:
-            self._fail(f"Codex App Server initialization failed: {self._error_text(message)}")
+            self._disconnect(f"Codex App Server initialization failed: {self._error_text(message)}")
             return
         self._connected = True
         self._send("initialized", {})
-        self._update_availability()
         self._read_account()
-        self._send("modelProvider/capabilities/read", {}, self._on_capabilities)
 
     def _read_account(self) -> None:
+        self._discard_requests(_ACCOUNT_METHODS)
+        self._account_refresh_pending = False
+        self._account_checked = False
+        self._image_capability = None
+        self._capability_error = False
+        self._update_availability()
         self._send("account/read", {"refreshToken": False}, self._on_account)
+        self._send("modelProvider/capabilities/read", {}, self._on_capabilities)
 
     def _on_account(self, message: dict) -> None:
         if "error" in message:
-            detail = f"Codex sign-in check failed: {self._error_text(message)}"
-            self.connectionChanged.emit(detail)
-            self._fail(detail)
+            self._disconnect(f"Codex sign-in check failed: {self._error_text(message)}")
             return
-        account = (message.get("result") or {}).get("account") or {}
+        account = _object(_object(message.get("result")).get("account"))
         self._account_checked = True
         self._auth_type = account.get("type")
-        self._plan_type = account.get("planType")
         self._update_availability()
 
     def _on_capabilities(self, message: dict) -> None:
         self._capability_error = "error" in message
         self._capability_reason = self._error_text(message) if self._capability_error else ""
-        self._image_capability = bool((message.get("result") or {}).get("imageGeneration"))
+        self._image_capability = _object(message.get("result")).get("imageGeneration") is True
         self._update_availability()
 
     def _update_availability(self) -> None:
@@ -198,6 +247,7 @@ class CodexImageService(QtCore.QObject):
     def sign_in(self) -> None:
         if not self._connected or self.is_busy:
             return
+        self._discard_requests(_ACCOUNT_METHODS)
         self._cancel_requested = False
         self._login_id = None
         self._account_checked = False
@@ -214,10 +264,10 @@ class CodexImageService(QtCore.QObject):
         if "error" in message:
             self._finish_failure(f"Could not start ChatGPT sign-in: {self._error_text(message)}")
             return
-        result = message.get("result") or {}
+        result = _object(message.get("result"))
         self._login_id = result.get("loginId")
         url = result.get("authUrl")
-        if not self._login_id or not url:
+        if not isinstance(self._login_id, str) or not self._login_id or not isinstance(url, str) or not url:
             self._finish_failure("Codex did not return a ChatGPT sign-in URL.")
             return
         if self._cancel_requested:
@@ -239,7 +289,7 @@ class CodexImageService(QtCore.QObject):
         for source in reference_images:
             try:
                 path = Path(source).resolve(strict=True)
-            except OSError:
+            except (OSError, RuntimeError, ValueError):
                 self.failed.emit("A reference image was moved or removed. Drop it again.")
                 return
             if not path.is_file() or path.suffix.lower() not in {".png", ".jpg", ".jpeg"}:
@@ -249,14 +299,15 @@ class CodexImageService(QtCore.QObject):
                 self.failed.emit(f"Could not read reference image: {path.name}.")
                 return
             images.append(path)
-        self._set_busy("generation")
         self._thread_id = None
         self._turn_id = None
         self._image_path = None
+        self._stored_image_ids.clear()
         self._image_failure = None
         self._cancel_requested = False
         self._prompt = prompt.strip()
         self._reference_images = tuple(images)
+        self._set_busy("generation")
         self.progress.emit("Starting image generation...")
         self._send(
             "thread/start",
@@ -274,8 +325,8 @@ class CodexImageService(QtCore.QObject):
         if "error" in message:
             self._finish_failure(f"Could not start a Codex image session: {self._error_text(message)}")
             return
-        self._thread_id = ((message.get("result") or {}).get("thread") or {}).get("id")
-        if not self._thread_id:
+        self._thread_id = _object(_object(message.get("result")).get("thread")).get("id")
+        if not isinstance(self._thread_id, str) or not self._thread_id:
             self._finish_failure("Codex did not return a session ID.")
             return
         if self._cancel_requested:
@@ -299,19 +350,23 @@ class CodexImageService(QtCore.QObject):
         if "error" in message:
             self._finish_failure(f"Could not start image generation: {self._error_text(message)}")
             return
-        self._turn_id = ((message.get("result") or {}).get("turn") or {}).get("id")
-        if not self._turn_id:
+        self._turn_id = _object(_object(message.get("result")).get("turn")).get("id")
+        if not isinstance(self._turn_id, str) or not self._turn_id:
             self._finish_failure("Codex did not return a turn ID.")
             return
         if self._cancel_requested:
             self._request_interrupt()
         else:
             self.progress.emit("Waiting for Codex to generate the image...")
+        events, self._early_events = self._early_events, []
+        for method, params in events:
+            self._on_notification(method, params)
 
     def cancel(self) -> None:
         if not self.is_busy or self._cancel_requested:
             return
         self._cancel_requested = True
+        self._operation_timer.start(_REQUEST_TIMEOUT_MS)
         self.progress.emit("Cancellation requested; waiting for Codex to confirm...")
         if self._busy == "login" and self._login_id:
             self._send("account/login/cancel", {"loginId": self._login_id}, self._on_cancel_response)
@@ -329,7 +384,7 @@ class CodexImageService(QtCore.QObject):
         if "error" in message:
             self.progress.emit("Codex did not accept the cancellation request; waiting for the result...")
         elif self._busy == "login":
-            status = (message.get("result") or {}).get("status")
+            status = _object(message.get("result")).get("status")
             if status == "canceled":
                 self._login_id = None
                 self._finish_cancelled()
@@ -339,26 +394,32 @@ class CodexImageService(QtCore.QObject):
                 self._read_account()
 
     def _read_stdout(self) -> None:
-        self._buffer.extend(bytes(self._process.readAllStandardOutput()))
-        while b"\n" in self._buffer:
-            line, _, rest = self._buffer.partition(b"\n")
-            self._buffer = bytearray(rest)
+        # An inline image may span many reads. Split only the new bytes.
+        lines = bytearray(self._process.readAllStandardOutput()).split(b"\n")
+        self._buffer.extend(lines[0])
+        if len(lines) == 1:
+            return
+        lines[0] = self._buffer
+        self._buffer = lines.pop()
+        for line in lines:
+            if self._stopping or self._disconnect_reported:
+                return
             try:
-                message = json.loads(line)
-            except (UnicodeDecodeError, json.JSONDecodeError):
+                message = _object(json.loads(line))
+            except (ValueError, RecursionError):
                 continue
             request_id = message.get("id")
-            if request_id is not None and request_id in self._callbacks:
-                timer = self._request_timers.pop(request_id)
-                timer.stop()
-                timer.deleteLater()
-                self._callbacks.pop(request_id)(message)
-            elif message.get("method"):
-                self._on_notification(message["method"], message.get("params") or {})
+            method = message.get("method")
+            if isinstance(method, str) and request_id is None:
+                self._on_notification(method, _object(message.get("params")))
+            elif method is None and type(request_id) is int and ("result" in message or "error" in message):
+                request = self._take_request(request_id)
+                if request is not None:
+                    request.callback(message)
 
     def _on_notification(self, method: str, params: dict) -> None:
         if method == "account/login/completed" and self._busy == "login":
-            if params.get("loginId") != self._login_id:
+            if not self._login_id or params.get("loginId") != self._login_id:
                 return
             self._login_id = None
             if params.get("success"):
@@ -369,74 +430,117 @@ class CodexImageService(QtCore.QObject):
                 self._finish_failure("Sign-in ended after cancellation was requested; cancellation was not confirmed.")
             else:
                 self._finish_failure(f"ChatGPT sign-in failed: {params.get('error') or 'Unknown error'}")
-        elif method == "account/updated" and self._busy != "login":
-            self._read_account()
-        elif method == "item/started" and self._busy == "generation":
-            if (params.get("item") or {}).get("type") == "imageGeneration":
-                self.progress.emit("Generating image...")
-        elif method == "item/completed" and self._busy == "generation":
-            item = params.get("item") or {}
-            if item.get("type") == "imageGeneration":
-                self._capture_image_item(item)
-        elif method == "turn/completed" and self._busy == "generation":
-            if params.get("threadId") != self._thread_id:
-                return
-            turn = params.get("turn") or {}
-            if self._turn_id and turn.get("id") != self._turn_id:
-                return
-            for item in turn.get("items") or []:
-                if item.get("type") == "imageGeneration":
-                    self._capture_image_item(item)
-            status = turn.get("status")
-            if status == "interrupted":
-                self._finish_cancelled()
-            elif status == "completed" and self._image_path is not None:
-                reader = QtGui.QImageReader(str(self._image_path))
-                if reader.read().isNull():
-                    self._finish_failure(f"Codex returned an image that could not be decoded: {reader.errorString()}")
-                    return
-                path = str(self._image_path)
-                self._set_busy(None)
-                self.progress.emit("Image ready.")
-                self.imageReady.emit(path)
-            elif self._image_failure:
-                self._finish_failure(self._image_failure)
+        elif method == "account/updated" and self._connected and self._busy != "login":
+            # A background refresh must not disconnect an active generation on failure.
+            if self.is_busy:
+                self._account_refresh_pending = True
             else:
-                detail = (turn.get("error") or {}).get("message")
-                self._finish_failure(detail or "Codex finished without a retrievable generated image.")
+                self._read_account()
+        elif self._busy == "generation" and method in {"item/started", "item/completed", "turn/completed"}:
+            self._generation_event(method, params)
+
+    def _generation_event(self, method: str, params: dict) -> None:
+        if not self._thread_id or params.get("threadId") != self._thread_id:
+            return
+        turn = _object(params.get("turn"))
+        item = _object(params.get("item"))
+        if method != "turn/completed" and item.get("type") != "imageGeneration":
+            return
+        if self._turn_id is None:
+            # A notification can race the response to turn/start. Validate its ID after the response.
+            self._early_events.append((method, params))
+            return
+        turn_id = turn.get("id") if method == "turn/completed" else params.get("turnId")
+        if turn_id != self._turn_id:
+            return
+        if method == "item/started":
+            if not self._cancel_requested:
+                self.progress.emit("Generating image...")
+        elif method == "item/completed":
+            self._capture_image_item(item)
+        else:
+            self._complete_turn(turn)
+
+    def _complete_turn(self, turn: dict) -> None:
+        status = turn.get("status")
+        if status == "interrupted":
+            self._finish_cancelled()
+            return
+        items = turn.get("items")
+        if isinstance(items, list):
+            for item in items:
+                if _object(item).get("type") == "imageGeneration":
+                    self._capture_image_item(item)
+        if status == "completed" and self._image_path is not None:
+            path = str(self._image_path)
+            self._set_busy(None)
+            self.progress.emit("Image ready.")
+            self.imageReady.emit(path)
+        else:
+            detail = _object(turn.get("error")).get("message")
+            self._finish_failure(str(self._image_failure or detail or "Codex finished without a retrievable generated image."))
 
     def _capture_image_item(self, item: dict) -> None:
-        failure = item.get("failure") or {}
+        # Do not copy an image twice when turn/completed repeats item/completed.
+        # A later distinct image in this turn can still supersede the first.
+        image_id = item.get("id")
+        image_id = image_id if isinstance(image_id, str) else ""
+        if image_id in self._stored_image_ids:
+            return
+        failure = _object(item.get("failure"))
         if failure.get("type") == "usageLimitExceeded":
             self._image_failure = "Image generation usage limit reached for this ChatGPT account."
             return
         saved_path = item.get("savedPath")
-        if saved_path:
+        if isinstance(saved_path, str) and saved_path:
             path = Path(saved_path)
-            if path.is_file():
-                destination = Path(self._workspace.name) / f"generated-original-{uuid.uuid4().hex}{path.suffix or '.png'}"
-                try:
-                    shutil.copyfile(path, destination)
-                except OSError:
-                    self._image_failure = "Codex returned an image that could not be kept for preview."
-                    return
-                self._image_path = destination
-                return
-        result = item.get("result") or ""
-        if result.startswith("data:image/") and ";base64," in result:
-            header, encoded = result.split(",", 1)
-            suffix = ".png" if "png" in header else ".webp" if "webp" in header else ".jpg"
-            path = Path(self._workspace.name) / f"generated-original-{uuid.uuid4().hex}{suffix}"
             try:
-                path.write_bytes(base64.b64decode(encoded, validate=True))
-                self._image_path = path
+                if path.is_file():
+                    self._store_image(path, image_id)
+                    return
             except (ValueError, OSError):
-                self._image_failure = "Codex returned an image that could not be saved."
+                self._image_failure = "Codex returned an image that could not be kept for preview."
+        result = item.get("result")
+        if isinstance(result, str) and result:
+            encoded = result.split(",", 1)[1] if result.startswith("data:image/") and ";base64," in result else result
+            try:
+                self._store_image(base64.b64decode(encoded, validate=True), image_id)
+            except (ValueError, OSError):
+                self._image_failure = "Codex returned an image that could not be decoded or saved."
         elif item.get("status") == "failed":
             self._image_failure = "Codex image generation failed."
 
+    def _store_image(self, source: Path | bytes, image_id: str) -> None:
+        # Preserve the original bytes and name them according to the actual file format.
+        path = Path(self._workspace.name) / f"generated-original-{uuid.uuid4().hex}"
+        try:
+            if isinstance(source, Path):
+                shutil.copyfile(source, path)
+            else:
+                path.write_bytes(source)
+            reader = QtGui.QImageReader(str(path))
+            fmt = bytes(reader.format())
+            valid = fmt in {b"png", b"jpeg", b"webp", b"bmp", b"tiff"} and not reader.read().isNull()
+            del reader  # Release the Windows file handle before renaming or deleting.
+            if not valid:
+                raise ValueError("Unsupported or corrupt image")
+            self._image_path = path.rename(path.with_suffix("." + fmt.decode("ascii")))
+            self._stored_image_ids.add(image_id)
+        finally:
+            path.unlink(missing_ok=True)
+
     def _set_busy(self, mode: str | None) -> None:
+        if mode is None:
+            self._operation_timer.stop()
+            self._discard_requests(_OPERATION_METHODS)
+            self._early_events.clear()
+            self._thread_id = self._turn_id = self._login_id = None
+            self._reference_images = ()
+        else:
+            self._operation_timer.start(_OPERATION_TIMEOUT_MS)
         self._busy = mode
+        if mode is None and self._account_refresh_pending:
+            self._read_account()
         self.busyChanged.emit(mode is not None)
 
     def _finish_cancelled(self) -> None:
@@ -463,39 +567,53 @@ class CodexImageService(QtCore.QObject):
 
     @staticmethod
     def _error_text(message: dict) -> str:
-        return str((message.get("error") or {}).get("message") or "Unknown Codex error")
+        return str(_object(message.get("error")).get("message") or "Unknown Codex error")
 
     def _drain_stderr(self) -> None:
         self._process.readAllStandardError()
 
     def _on_process_error(self, _error) -> None:
-        if not self._stopping and self._process.state() == QtCore.QProcess.NotRunning:
-            self._on_process_finished()
+        self._disconnect(f"Codex connection failed: {self._process.errorString()}")
 
     def _on_process_finished(self, *_args) -> None:
+        self._disconnect("Codex App Server disconnected.")
+
+    def _reset_connection(self) -> None:
+        self._discard_requests()
+        self._operation_timer.stop()
+        self._buffer.clear()
+        self._connected = False
+        self._account_checked = False
+        self._account_refresh_pending = False
+        self._auth_type = None
+        self._image_capability = None
+        self._capability_error = False
+        self._capability_reason = ""
+
+    def _disconnect(self, message: str) -> None:
         if self._stopping or self._disconnect_reported:
             return
         self._disconnect_reported = True
-        for timer in self._request_timers.values():
-            timer.stop()
-            timer.deleteLater()
-        self._request_timers.clear()
-        self._callbacks.clear()
-        self._connected = False
+        self._reset_connection()
+        if self._process.state() != QtCore.QProcess.NotRunning:
+            self._process.kill()
+        self.connectionChanged.emit(message)
         self.availabilityChanged.emit(False)
-        self.connectionChanged.emit("Codex App Server disconnected.")
         if self.is_busy:
-            self._finish_failure("Codex disconnected before the request finished; cancellation is unconfirmed.")
+            self._finish_failure(message)
+        else:
+            self._fail(message)
 
     def shutdown(self) -> None:
+        if self._stopping:
+            return
         self._stopping = True
-        for timer in self._request_timers.values():
-            timer.stop()
-            timer.deleteLater()
-        self._request_timers.clear()
-        self._callbacks.clear()
+        self._reset_connection()
+        if self.is_busy:
+            self._set_busy(None)
         if self._process.state() != QtCore.QProcess.NotRunning:
-            self._process.terminate()
+            # EOF lets the stdio server release child processes and file handles.
+            self._process.closeWriteChannel()
             if not self._process.waitForFinished(2000):
                 self._process.kill()
                 self._process.waitForFinished(1000)

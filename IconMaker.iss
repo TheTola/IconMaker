@@ -1,9 +1,14 @@
-#define AppVersion "1.0.3"
+#define AppVersion "1.0.4"
+#ifndef AppBuildDir
+#define AppBuildDir "build\release-dist\IconMaker"
+#endif
 
 [Setup]
 AppId={{05A985C7-DBA1-447B-B28A-90EF582B82C5}
 AppName=IconForge
 AppVersion={#AppVersion}
+VersionInfoVersion={#AppVersion}
+VersionInfoProductVersion={#AppVersion}
 AppPublisher=InfiniWorks
 DefaultDirName={localappdata}\Programs\IconMaker
 DefaultGroupName=IconForge
@@ -23,7 +28,7 @@ CloseApplications=yes
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"
 
 [Files]
-Source: "build\release-dist\IconMaker\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#AppBuildDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\IconForge"; Filename: "{app}\IconMaker.exe"

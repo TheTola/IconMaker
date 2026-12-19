@@ -24,6 +24,7 @@ from AppTheme import APPEARANCES, theme_css, theme_manager
 from GenSignInState import APP_OPENED_KEY, SIGN_IN_PROVIDERS, send_generator_command, should_offer_sign_in, sign_in_status
 from AppAmbient import AppAmbientRoot
 from AppTitleBar import CustomTitleBar, TITLE_BAR_CSS
+from SapphireFrame import sapphire_outline
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -41,7 +42,7 @@ from AppIdentity import (
 )
 from GenArchive import ArchiveSidebar, ArchiveEntrySnapshot, THUMB_SIZE
 from ArchiveImageViewer import ArchiveImageViewer
-from GeneratedImageInfo import copy_archive_records, copy_record, delete_record, move_record
+from GeneratedImageInfo import archive_added_ns, copy_record, delete_record, move_record, record_archive_addition
 
 from Gen3 import scan_and_convert
 from Gen4 import get_app_icon
@@ -49,6 +50,7 @@ from Gen4 import get_app_icon
 IS_WINDOWS = sys.platform.startswith("win")
 IS_MAC = sys.platform == "darwin"
 SAGE_TOOLTIP = "Open image generation tools."
+PORTFOLIO_URL = "https://tola-systems-portfolio.silversentinel.chatgpt.site"
 
 APP_DIR = Path(__file__).resolve().parent
 ASSETS_DIR = APP_DIR / "assets"
@@ -57,10 +59,12 @@ ASSETS_DIR = APP_DIR / "assets"
 SAGE_BUTTON_IMAGE_PATH = ASSETS_DIR / "IcoSage.png"
 SAGE_BUTTON_IMAGE_LIGHT_PATH = ASSETS_DIR / "IcoSageLight.png"
 
-# Keep the Sage artwork legible within the shortcut card.
-HERO_ICON_SIZE = 213
-SAGE_BTN_SIZE = HERO_ICON_SIZE
+WORKSPACE_BASE_HEIGHT = 633  # Main viewport in the initial 1180 x 760 window
+WORKSPACE_CONTROL_HEIGHT = 36
+SAGE_BTN_SIZE = 198
+SAGE_ICON_SIZE = 180
 COMPLETION_DISPLAY_MS = 8000
+STATUS_FADE_MS = 300_000
 
 
 def _count_files(root: Path) -> int:
@@ -170,6 +174,17 @@ def _repolish(widget: QtWidgets.QWidget) -> None:
         widget.update()
 
 
+def _scroll_panel(content: QtWidgets.QWidget) -> QtWidgets.QScrollArea:
+    scroll = QtWidgets.QScrollArea()
+    scroll.setObjectName("PanelScroll")
+    scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+    scroll.setWidgetResizable(True)
+    scroll.setWidget(content)
+    scroll.viewport().setAutoFillBackground(False)
+    content.setAutoFillBackground(False)
+    return scroll
+
+
 class CardFrame(QtWidgets.QFrame):
     def __init__(self, title: str = "", parent=None):
         super().__init__(parent)
@@ -189,14 +204,18 @@ class CardFrame(QtWidgets.QFrame):
         shadow = QtWidgets.QGraphicsDropShadowEffect(self)
         shadow.setBlurRadius(28)
         shadow.setOffset(0, 8)
-        shadow.setColor(QtGui.QColor(0, 0, 0, 85))
         self.setGraphicsEffect(shadow)
         theme_manager().changed.connect(self._apply_shadow_theme)
         self._apply_shadow_theme()
 
     def _apply_shadow_theme(self, *_args) -> None:
-        color = QtGui.QColor(32, 67, 96, 38) if theme_manager().appearance == "Light" else QtGui.QColor(0, 0, 0, 85)
-        self.graphicsEffect().setColor(color)
+        theme = theme_manager()
+        # A card-sized blur would repaint its whole subtree on every sky frame.
+        shadow = self.graphicsEffect()
+        shadow.setEnabled(theme.appearance == "Light" and not self.property("conversionCard"))
+        color = QtGui.QColor(theme.colors.text)
+        color.setAlpha(38)
+        shadow.setColor(color)
 
     def body_layout(self) -> QtWidgets.QVBoxLayout:
         return self.layout()  # type: ignore[return-value]
@@ -230,18 +249,17 @@ class RecursiveCheckBox(QtWidgets.QCheckBox):
         option = QtWidgets.QStyleOptionButton()
         self.initStyleOption(option)
         painter = QtWidgets.QStylePainter(self)
-        painter.drawControl(QtWidgets.QStyle.CE_CheckBoxLabel, option)
-
         rect = self.style().subElementRect(QtWidgets.QStyle.SE_CheckBoxIndicator, option, self).adjusted(0, 0, -1, -1)
+        option.rect = self.style().subElementRect(QtWidgets.QStyle.SE_CheckBoxContents, option, self)
+        painter.drawControl(QtWidgets.QStyle.CE_CheckBoxLabel, option)
         colors = theme_manager().colors
-        dark = theme_manager().appearance == "Dark"
         accent = QtGui.QColor(colors.accent if self.isEnabled() else colors.disabled)
         painter.setRenderHint(QtGui.QPainter.Antialiasing)
         painter.setPen(QtGui.QPen(accent, 1.5))
         painter.setBrush(accent if self.isChecked() else QtGui.QColor(colors.field))
         painter.drawRoundedRect(QtCore.QRectF(rect), 4, 4)
         if self.isChecked():
-            mark = QtGui.QColor("#000000" if dark else "#ffffff")
+            mark = QtGui.QColor(colors.on_accent)
             painter.setPen(QtGui.QPen(mark, 2.4, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
             check = QtGui.QPainterPath(QtCore.QPointF(rect.x() + rect.width() * 0.22, rect.y() + rect.height() * 0.52))
             check.lineTo(rect.x() + rect.width() * 0.43, rect.y() + rect.height() * 0.73)
@@ -600,7 +618,7 @@ class SegmentedMode(QtWidgets.QWidget):
         self.setObjectName("SegMode")
         lay = QtWidgets.QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(0)
+        lay.setSpacing(5)
 
         self.btn_file = QtWidgets.QPushButton("Image")
         self.btn_folder = QtWidgets.QPushButton("Folder")
@@ -671,7 +689,8 @@ class NeonRippleIconButton(QtWidgets.QPushButton):
         self._glow_fx = QtWidgets.QGraphicsDropShadowEffect(self)
         self._glow_fx.setOffset(0, 0)
         self._glow_fx.setBlurRadius(self._glow_blur)
-        self._glow_fx.setColor(QtGui.QColor(54, 201, 232, self._glow_alpha))
+        self._refresh_glow()
+        theme_manager().changed.connect(self._refresh_glow)
         self.setGraphicsEffect(self._glow_fx)
 
         self._glow_anim = QtCore.QPropertyAnimation(self, b"glowBlur", self)
@@ -709,7 +728,12 @@ class NeonRippleIconButton(QtWidgets.QPushButton):
 
     def _set_glow_alpha(self, v: int) -> None:
         self._glow_alpha = int(v)
-        self._glow_fx.setColor(QtGui.QColor(54, 201, 232, max(0, min(255, int(v)))))
+        self._refresh_glow()
+
+    def _refresh_glow(self) -> None:
+        color = QtGui.QColor(theme_manager().colors.accent)
+        color.setAlpha(max(0, min(255, self._glow_alpha)))
+        self._glow_fx.setColor(color)
 
     glowAlpha = QtCore.Property(int, fget=_get_glow_alpha, fset=_set_glow_alpha)
 
@@ -739,15 +763,13 @@ class NeonRippleIconButton(QtWidgets.QPushButton):
         if pm.isNull():
             return
 
-        btn = int(SAGE_BTN_SIZE)
-        self.setFixedSize(btn, btn)
-
         self.setIcon(QtGui.QIcon(pm))
-        self.setIconSize(QtCore.QSize(btn - 26, btn - 26))
 
-        # circular mask
-        region = QtGui.QRegion(QtCore.QRect(0, 0, btn, btn), QtGui.QRegion.Ellipse)
-        self.setMask(region)
+    def set_diameter(self, diameter: int) -> None:
+        self.setFixedSize(diameter, diameter)
+        icon = round(diameter * SAGE_ICON_SIZE / SAGE_BTN_SIZE)
+        self.setIconSize(QtCore.QSize(icon, icon))
+        self.setMask(QtGui.QRegion(self.rect(), QtGui.QRegion.Ellipse))
 
     def enterEvent(self, e: QtCore.QEvent) -> None:
         self._glow_anim.stop()
@@ -809,7 +831,7 @@ class NeonRippleIconButton(QtWidgets.QPushButton):
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
 
-        col = QtGui.QColor(54, 201, 232)
+        col = QtGui.QColor(theme_manager().colors.accent)
         col.setAlphaF(max(0.0, min(1.0, self._ripple_opacity)))
 
         p.setBrush(QtGui.QBrush(col))
@@ -872,41 +894,61 @@ class ArchiveRefreshWorker(QtCore.QObject):
     """
     finished = QtCore.Signal(int, object, object)
     failed = QtCore.Signal(int, str)
+    message = QtCore.Signal(str)
+    done = QtCore.Signal()
 
     def __init__(
         self,
         generation: int,
         paths: eng.EnginePaths,
         known_signatures: dict[str, tuple[int, float]],
+        changed_dirs: tuple[str, ...] = (),
     ) -> None:
         super().__init__()
         self.generation = generation
         self.paths = paths
         self.known_signatures = dict(known_signatures)
+        self.changed_dirs = changed_dirs
 
     @QtCore.Slot()
     def run(self) -> None:
+        thread = self.thread()
+
+        def cancelled() -> bool:
+            return thread is not None and thread.isInterruptionRequested()
+
         try:
+            if cancelled():
+                return
+            if self.changed_dirs and not GenOps.is_archive_storage_paused():
+                icons = self.paths.icons_dir.resolve()
+                directories = [Path(path).resolve() for path in self.changed_dirs]
+                if any(directory.is_relative_to(icons) for directory in directories):
+                    GenOps.clean_generated_icons_dir(
+                        paths=self.paths, logfn=self.message.emit, is_cancelled=cancelled,
+                    )
+                for directory in directories:
+                    if cancelled():
+                        return
+                    GenOps.reconcile_image_copies(paths=self.paths, directory=directory, logfn=self.message.emit)
+
             snapshots: list[ArchiveEntrySnapshot] = []
             for path in eng.list_archive_source_images(paths=self.paths):
-                thread = self.thread()
-                if thread is not None and thread.isInterruptionRequested():
+                if cancelled():
                     return
                 try:
                     snapshots.append(self._build_snapshot(path))
                 except FileNotFoundError:
                     continue
-            thread = self.thread()
-            if thread is not None and thread.isInterruptionRequested():
+            if cancelled():
                 return
-            # Archive browsing is newest-first so freshly imported or edited
-            # images surface immediately without forcing the user to hunt
-            # through an alphabetized grid.
-            snapshots.sort(key=lambda item: (-item.signature_mtime, str(item.path).casefold()))
             watch_paths = GenOps.build_archive_storage_watch_paths(self.paths)
-            self.finished.emit(self.generation, snapshots, watch_paths)
+            if not cancelled():
+                self.finished.emit(self.generation, snapshots, watch_paths)
         except Exception as exc:
             self.failed.emit(self.generation, f"{type(exc).__name__}: {exc}")
+        finally:
+            self.done.emit()
 
     def _build_snapshot(self, path: Path) -> ArchiveEntrySnapshot:
         resolved = Path(path).resolve()
@@ -922,6 +964,7 @@ class ArchiveRefreshWorker(QtCore.QObject):
             signature_size=signature[0],
             signature_mtime=signature[1],
             changed=changed,
+            archive_added_ns=archive_added_ns(resolved, stat),
         )
         if not changed:
             return snapshot
@@ -1070,6 +1113,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._archive_refresh_running = False
         self._archive_refresh_pending = False
         self._archive_refresh_generation = 0
+        self._archive_changed_dirs: set[str] = set()
         self._archive_refresh_thread: QtCore.QThread | None = None
         self._archive_refresh_worker: ArchiveRefreshWorker | None = None
 
@@ -1078,7 +1122,8 @@ class MainWindow(QtWidgets.QMainWindow):
         _yield_to_startup_splash()
 
         self.setWindowTitle(APP_DISPLAY_VERSION)
-        self.setMinimumSize(1180, 760)
+        self.setMinimumSize(860, 480)
+        self.resize(1180, 760)
         self.setAcceptDrops(True)
 
         self._build_ui()
@@ -1108,9 +1153,11 @@ class MainWindow(QtWidgets.QMainWindow):
         QtCore.QTimer.singleShot(0, self._startup_scan)
 
     def _startup_scan(self) -> None:
+        paths = self.paths
+
         def work(_progress, log, _cancelled):
-            GenOps.reconcile_image_copies(paths=self.paths, on_start_or_close=True, logfn=log)
-            return scan_and_convert()
+            GenOps.reconcile_image_copies(paths=paths, on_start_or_close=True, logfn=log)
+            return scan_and_convert(paths=paths)
 
         self._start_operation("startup", work, "Scanning archive...")
 
@@ -1121,6 +1168,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self._archive_image_signatures = None
             self._archive_auto_convert_candidates.clear()
             self._archive_auto_convert_pending = False
+            self._archive_changed_dirs.clear()
+            self._archive_refresh_generation += 1
+            if self._archive_refresh_thread is not None:
+                self._archive_refresh_thread.requestInterruption()
         self.archive_storage_root = root
         self.paths = eng.EnginePaths.from_archive_storage_root(root)
         eng.ensure_archive_storage_dirs(self.paths)
@@ -1163,11 +1214,14 @@ class MainWindow(QtWidgets.QMainWindow):
         main_outer.addWidget(body, 1)
 
         self.main_area = QtWidgets.QWidget()
-        self.main_area.setMinimumWidth(580)
+        self.main_area.setObjectName("MainWorkspace")
         left = QtWidgets.QVBoxLayout(self.main_area)
         left.setContentsMargins(0, 0, 0, 0)
-        left.setSpacing(10)
-        body_layout.addWidget(self.main_area, 1)
+        left.setSpacing(12)
+        self.main_scroll = _scroll_panel(self.main_area)
+        self.main_scroll.setAlignment(QtCore.Qt.AlignHCenter | QtCore.Qt.AlignTop)
+        self.main_scroll.setMinimumWidth(450)
+        body_layout.addWidget(self.main_scroll, 1)
 
         self.archive_sidebar = ArchiveSidebar(self)
         body_layout.addWidget(self.archive_sidebar)
@@ -1176,29 +1230,30 @@ class MainWindow(QtWidgets.QMainWindow):
 
         source = CardFrame('Source')
         self.source_card = source
-        left.addWidget(source)
+        left.addWidget(source, 30)
         sg = QtWidgets.QGridLayout()
+        self._source_grid = sg
         sg.setHorizontalSpacing(8)
         sg.setVerticalSpacing(8)
         source.body_layout().addLayout(sg)
 
         self.mode_seg = SegmentedMode()
-        self.mode_seg.setFixedWidth(240)
-        sg.addWidget(self.mode_seg, 0, 0, 1, 3)
+        mode_row = QtWidgets.QHBoxLayout()
+        mode_row.addWidget(self.mode_seg)
+        self.chk_recursive = RecursiveCheckBox('Recursive')
+        self.chk_recursive.setObjectName("RecursiveOption")
+        mode_row.addWidget(self.chk_recursive)
+        mode_row.addStretch(1)
+        sg.addLayout(mode_row, 0, 0, 1, 3)
 
         self.edit_input = DropLineEdit()
         self.edit_input.setPlaceholderText("Select Image...")
         self.btn_browse_input = QtWidgets.QPushButton("Select Image...")
         self.btn_browse_input.setCursor(QtCore.Qt.PointingHandCursor)
-        self.btn_browse_input.setFixedWidth(160)
         sg.setColumnStretch(0, 1)
         sg.setColumnStretch(1, 1)
         sg.addWidget(self.edit_input, 1, 0, 1, 2)
         sg.addWidget(self.btn_browse_input, 1, 2)
-
-        self.chk_recursive = RecursiveCheckBox('Recursive')
-        self.chk_recursive.setObjectName("RecursiveOption")
-        sg.addWidget(self.chk_recursive, 2, 0, 1, 2)
 
         self.quick_action_row = QtWidgets.QHBoxLayout()
         self.quick_action_row.setContentsMargins(0, 0, 0, 0)
@@ -1212,24 +1267,30 @@ class MainWindow(QtWidgets.QMainWindow):
             self.btn_open_current_generated_icon,
         ):
             btn.setCursor(QtCore.Qt.PointingHandCursor)
-            btn.setFixedHeight(32)
             self.quick_action_row.addWidget(btn)
         self.quick_action_row.addStretch(1)
         source.body_layout().addLayout(self.quick_action_row)
 
         run_card = CardFrame('Conversion')
         # Nested graphics effects can paint a rectangular shadow over the progress row.
+        run_card.setProperty("conversionCard", True)
         run_card.graphicsEffect().setEnabled(False)
-        run_card.setProperty("sectionKind", "conversion")
-        left.addWidget(run_card)
+        self.conversion_card = run_card
+        left.addWidget(run_card, 21)
         run_layout = run_card.body_layout()
 
         btn_row = QtWidgets.QHBoxLayout()
         btn_row.setSpacing(8)
         self.btn_run = NeonCTAButton('Run')
-        self.btn_run.setFixedWidth(132)
-        self.btn_run.setFixedHeight(40)
         btn_row.addWidget(self.btn_run)
+        self.btn_last_result = QtWidgets.QPushButton("Last Result")
+        self.btn_last_result.setCheckable(True)
+        self.btn_last_result.hide()
+        self.btn_open_icons_folder = QtWidgets.QPushButton("Open Icons")
+        for button in (self.btn_last_result, self.btn_open_icons_folder):
+            button.setObjectName("QuickActionButton")
+            button.setCursor(QtCore.Qt.PointingHandCursor)
+            btn_row.addWidget(button, 0, QtCore.Qt.AlignVCenter)
         btn_row.addStretch(1)
         run_layout.addLayout(btn_row)
 
@@ -1243,32 +1304,51 @@ class MainWindow(QtWidgets.QMainWindow):
         self._progress_fade = QtCore.QPropertyAnimation(self._progress_opacity, b"opacity", self)
         self._progress_fade.finished.connect(self._finish_visibility_fades)
         self.bar.hide()
-        self.status_line = QtWidgets.QLabel('Ready.')
+        self.status_line = QtWidgets.QLabel()
         self.status_line.setObjectName('StatusLine')
+        self.status_line.setWordWrap(True)
+        policy = self.status_line.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self.status_line.setSizePolicy(policy)
+        self._status_opacity = QtWidgets.QGraphicsOpacityEffect(self.status_line)
+        self.status_line.setGraphicsEffect(self._status_opacity)
         self.result_detail = QtWidgets.QLabel()
         self.result_detail.setObjectName('ResultDetail')
         self.result_detail.setWordWrap(True)
         self._detail_opacity = QtWidgets.QGraphicsOpacityEffect(self.result_detail)
-        self._detail_opacity.setOpacity(0.0)
         self.result_detail.setGraphicsEffect(self._detail_opacity)
-        self._detail_fade = QtCore.QPropertyAnimation(self._detail_opacity, b"opacity", self)
-        self._detail_fade.finished.connect(self._finish_visibility_fades)
-        self.result_detail.hide()
+        self._status_fade = QtCore.QTimeLine(STATUS_FADE_MS, self)
+        self._status_fade.setUpdateInterval(1000)
+        self._status_fade.setEasingCurve(QtCore.QEasingCurve.InQuad)
+        self._status_fade.valueChanged.connect(self._update_status_fade)
+        self._status_fade.finished.connect(self.status_line.hide)
+        self._status_fade.finished.connect(self.result_detail.hide)
         self._completion_display_state = "none"
         self._completion_idle_timer = QtCore.QTimer(self)
         self._completion_idle_timer.setSingleShot(True)
         self._completion_idle_timer.setInterval(COMPLETION_DISPLAY_MS)
         self._completion_idle_timer.timeout.connect(self._fade_completed_display)
-        run_layout.addWidget(self.bar)
         run_layout.addWidget(self.status_line)
+        run_layout.addWidget(self.bar)
         run_layout.addWidget(self.result_detail)
+        self._set_status("Ready.")
+
+        self.conversion_summary = QtWidgets.QPlainTextEdit()
+        self.conversion_summary.setAccessibleName("Last conversion result")
+        self.conversion_summary.setReadOnly(True)
+        self.conversion_summary.setFixedHeight(112)
+        self.conversion_summary.hide()
+        run_layout.addWidget(self.conversion_summary)
+        self.btn_last_result.toggled.connect(self.conversion_summary.setVisible)
 
         sage_card = CardFrame('Sage')
         sage_card.setProperty("sageCard", True)
-        left.addWidget(sage_card)
+        self.sage_card = sage_card
+        left.addWidget(sage_card, 46)
         sage_layout = QtWidgets.QVBoxLayout()
         sage_layout.setContentsMargins(0, 0, 0, 0)
-        sage_layout.setSpacing(4)
+        sage_layout.setSpacing(2)
+        sage_card.body_layout().setSpacing(8)
         sage_card.body_layout().addLayout(sage_layout)
 
         self.btn_sage = NeonRippleIconButton()
@@ -1280,9 +1360,12 @@ class MainWindow(QtWidgets.QMainWindow):
         sage_hint.setObjectName('SageHint')
         sage_hint.setAlignment(QtCore.Qt.AlignHCenter)
         sage_hint.setWordWrap(True)
-        sage_hint.setFixedWidth(400)
-        sage_layout.addWidget(sage_hint, 0, QtCore.Qt.AlignHCenter)
-        left.addStretch(1)
+        sage_layout.addWidget(sage_hint)
+        self._workspace_scale = None
+        self.main_scroll.installEventFilter(self)
+        self.edit_input.installEventFilter(self)
+        self.view_stack.installEventFilter(self)
+        self._size_workspace(1.0)
         _yield_to_startup_splash()
 
         self.page_settings = QtWidgets.QWidget()
@@ -1306,7 +1389,7 @@ class MainWindow(QtWidgets.QMainWindow):
         sb = QtWidgets.QVBoxLayout(settings_body)
         sb.setContentsMargins(0,0,0,0)
         sb.setSpacing(10)
-        settings_outer.addWidget(settings_body,1)
+        settings_outer.addWidget(_scroll_panel(settings_body), 1)
 
         upper = QtWidgets.QWidget()
         upper_layout = QtWidgets.QHBoxLayout(upper)
@@ -1324,7 +1407,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_settings_archive_storage = QtWidgets.QPushButton("Archive Settings")
         self.btn_settings_image = QtWidgets.QPushButton("Images")
         self.btn_settings_themes = QtWidgets.QPushButton("Themes")
-        for b in (self.btn_settings_archive_storage, self.btn_settings_image, self.btn_settings_themes):
+        self.btn_settings_about = QtWidgets.QPushButton("About")
+        for b in (
+            self.btn_settings_archive_storage,
+            self.btn_settings_image,
+            self.btn_settings_themes,
+            self.btn_settings_about,
+        ):
             b.setObjectName("SettingsNavButton")
             b.setCursor(QtCore.Qt.PointingHandCursor)
             b.setCheckable(True)
@@ -1374,7 +1463,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_open_archive_storage_root.setCursor(QtCore.Qt.PointingHandCursor)
         self.btn_change_archive_storage = QtWidgets.QPushButton("Change Archive Storage Location")
         self.btn_change_archive_storage.setCursor(QtCore.Qt.PointingHandCursor)
-        self.chk_launch_tray_at_startup = RecursiveCheckBox("Launch Tray at Startup")
+        self.chk_launch_tray_at_startup = RecursiveCheckBox("Start Tray at Sign-in")
         self.chk_launch_tray_at_startup.setChecked(GenOps.load_launch_tray_at_startup(self._settings))
         self.chk_promote_image_copies = RecursiveCheckBox("Rename copies when the original is deleted")
         self.chk_promote_image_copies.setChecked(GenOps.load_promote_image_copies(self._settings))
@@ -1399,12 +1488,18 @@ class MainWindow(QtWidgets.QMainWindow):
         if maintenance_card.title_label is not None:
             maintenance_card.title_label.setObjectName("SettingsSectionTitle")
         archive_layout.addWidget(maintenance_card)
-        for option in (
-            self.chk_launch_tray_at_startup,
-            self.chk_promote_image_copies,
-            self.chk_remove_extra_image_copies,
-        ):
-            maintenance_card.body_layout().addWidget(option)
+        startup_row = QtWidgets.QHBoxLayout()
+        startup_row.addWidget(self.chk_launch_tray_at_startup)
+        if IS_WINDOWS:
+            self.lbl_windows_startup_status = QtWidgets.QLabel()
+            startup_row.addWidget(self.lbl_windows_startup_status)
+            self.btn_windows_startup_apps = QtWidgets.QPushButton("Windows Startup Apps")
+            self.btn_windows_startup_apps.setCursor(QtCore.Qt.PointingHandCursor)
+            startup_row.addWidget(self.btn_windows_startup_apps)
+        startup_row.addStretch(1)
+        maintenance_card.body_layout().addLayout(startup_row)
+        maintenance_card.body_layout().addWidget(self.chk_promote_image_copies)
+        maintenance_card.body_layout().addWidget(self.chk_remove_extra_image_copies)
 
         archive_layout.addStretch(1)
         _yield_to_startup_splash()
@@ -1502,9 +1597,26 @@ class MainWindow(QtWidgets.QMainWindow):
             self.theme_buttons[appearance] = button
         themes_layout.addStretch(1)
 
+        about_page = QtWidgets.QWidget()
+        about_layout = QtWidgets.QVBoxLayout(about_page)
+        about_layout.setContentsMargins(0, 0, 0, 0)
+        self.settings_stack.addWidget(about_page)
+
+        about_card = CardFrame(APP_DISPLAY_NAME)
+        if about_card.title_label is not None:
+            about_card.title_label.setObjectName("SettingsSectionTitle")
+        about_layout.addWidget(about_card)
+        about_card.body_layout().addWidget(QtWidgets.QLabel(f"Version {APP_VERSION}"))
+        self.btn_open_portfolio = QtWidgets.QPushButton("Visit Portfolio")
+        self.btn_open_portfolio.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_open_portfolio.setToolTip(PORTFOLIO_URL)
+        about_card.body_layout().addWidget(self.btn_open_portfolio, 0, QtCore.Qt.AlignLeft)
+        about_layout.addStretch(1)
+
         self.btn_settings_archive_storage.clicked.connect(lambda: self.settings_stack.setCurrentIndex(0))
         self.btn_settings_image.clicked.connect(lambda: self.settings_stack.setCurrentIndex(1))
         self.btn_settings_themes.clicked.connect(lambda: self.settings_stack.setCurrentIndex(2))
+        self.btn_settings_about.clicked.connect(lambda: self.settings_stack.setCurrentIndex(3))
         self.settings_stack.setCurrentIndex(0)
         self._sync_settings_navigation(0)
         self.view_stack.setCurrentWidget(self.page_main)
@@ -1514,6 +1626,62 @@ class MainWindow(QtWidgets.QMainWindow):
     def _apply_sage_artwork(self) -> None:
         path = SAGE_BUTTON_IMAGE_LIGHT_PATH if self._theme.appearance == "Light" else SAGE_BUTTON_IMAGE_PATH
         self.btn_sage.set_icon_from_png(path)
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self.main_scroll and event.type() == QtCore.QEvent.Resize:
+            # Use the outer scroll area so a scrollbar appearing cannot trigger a sizing loop.
+            size = event.size()
+            scale = min(size.height() / WORKSPACE_BASE_HEIGHT, size.width() / 410, 2.5)
+            self._size_workspace(max(0.56, round(scale, 2)))
+        if watched in (self.edit_input, self.view_stack) and event.type() in (
+            QtCore.QEvent.Show, QtCore.QEvent.Move, QtCore.QEvent.Resize,
+        ):
+            root = self.centralWidget()
+            bottom = self.edit_input.mapTo(self.main_area, self.edit_input.rect().bottomLeft()).y()
+            top = self.main_scroll.mapTo(root, QtCore.QPoint()).y()
+            root.set_sky_clearance(top + bottom + 9, self.btn_sage.iconSize().width() // 2)
+        return super().eventFilter(watched, event)
+
+    def _size_workspace(self, scale: float) -> None:
+        if self._workspace_scale == scale:
+            return
+        self._workspace_scale = scale
+        margin = round(16 * scale)
+        vertical = max(4, round(min(14 * scale, 24 * scale - 10)))
+        gap = max(3, round(min(10 * scale, 17 * scale - 7)))
+        self.main_area.layout().setSpacing(round(12 * scale))
+        for card in (self.source_card, self.conversion_card, self.sage_card):
+            layout = card.body_layout()
+            layout.setContentsMargins(margin, vertical, margin, vertical)
+            layout.setSpacing(gap)
+        self._source_grid.setVerticalSpacing(round(0.8 * gap))
+        self._source_grid.setHorizontalSpacing(round(8 * scale))
+        self.quick_action_row.setSpacing(round(8 * scale))
+
+        control = max(26, round(WORKSPACE_CONTROL_HEIGHT * scale))
+        self.mode_seg.setFixedWidth(max(170, round(240 * scale)))
+        for button in (self.mode_seg.btn_file, self.mode_seg.btn_folder):
+            button.setFixedHeight(max(24, round(32 * scale)))
+        self.btn_browse_input.setFixedWidth(max(122, round(160 * scale)))
+        self.btn_run.setFixedSize(max(108, round(132 * scale)), max(28, round(40 * scale)))
+        for widget in (self.btn_browse_input, self.edit_input, self.btn_open_current_source_image,
+                       self.btn_open_current_generated_icon, self.btn_last_result, self.btn_open_icons_folder):
+            widget.setFixedHeight(control)
+        self.btn_sage.set_diameter(round(SAGE_BTN_SIZE * scale))
+        self.bar.setFixedHeight(max(20, round(20 * scale)))
+        self.conversion_summary.setFixedHeight(max(96, round(112 * scale)))
+
+        # Keep native widgets and sharp text at every DPI. Only restyle on a font step.
+        font = max(12, round(12 * scale))
+        style = f"""
+            QLabel, QPushButton, QLineEdit, QCheckBox, QPlainTextEdit, QProgressBar {{ font-size: {font}px; }}
+            QPushButton, QLineEdit {{ padding: 1px {font - 2}px; }}
+            #CardTitle {{ font-size: {max(13, round(16 * scale))}px; }}
+            #SageHint {{ font-size: {max(12, round(14 * scale))}px; }}
+            #ResultDetail {{ font-size: {max(11, font - 1)}px; }}
+        """
+        if style != self.main_area.styleSheet():
+            self.main_area.setStyleSheet(style)
 
     def _apply_theme(self) -> None:
         f = self.font()
@@ -1526,53 +1694,27 @@ class MainWindow(QtWidgets.QMainWindow):
         QMainWindow {
             background: transparent;
         }
-        #Hero {
+        #Hero, #Card {
             border-radius: 14px;
             background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-                stop:0 #132641, stop:0.55 #191c3b, stop:1 #28162f);
-            border: 1px solid #354861;
-            border-bottom: 1px solid #2b758b;
-        }
-        #AppMark {background: transparent;
+                stop:0 rgba(16,24,39,0.94), stop:1 rgba(11,20,35,0.81));
+            border: 1px solid rgba(75,164,203,0.42);
         }
         #HeroTitle { color: #f2f6fc; font-size: 21px; font-weight: 600; }
-        #MainHeaderStrip {
-            border-radius: 16px;
+        #MainWorkspace #Card {
             background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-                stop:0 rgba(10, 16, 34, 0.88),
-                stop:0.55 rgba(11, 19, 52, 0.88),
-                stop:1 rgba(31, 9, 46, 0.88));
-            border: 1px solid rgba(255,255,255,0.06);
+                stop:0 rgba(16,24,39,0.91), stop:0.38 rgba(11,20,35,0.67),
+                stop:0.84 rgba(11,20,35,0.18), stop:1 rgba(11,20,35,0.23));
         }
-        #BrandingImage {
-            background: transparent;
-        }
-        #MainHeaderTitle {
-            color: rgba(255,255,255,240);
-            font-size: 20px;
-            font-weight: 900;
-            letter-spacing: 0.4px;
-        }
-
-        #Card {
-            border-radius: 14px;
+        #MainWorkspace #Card[sageCard="true"] {
             background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                stop:0 #152139, stop:1 #0e172b);
-            border: 1px solid #38657c;
-            border-top: 1px solid #4b9bb1;
-        }
-        #Card[sectionKind="conversion"] {
-            background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                stop:0 #12283c, stop:1 #0e1b30);
-        }
-        #Card[sageCard="true"] {
-            background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-                stop:0 #11283d, stop:0.58 #171d3a, stop:1 #25152f);
+                stop:0 rgba(11,20,35,0.52), stop:0.40 rgba(11,20,35,0.37),
+                stop:0.76 rgba(11,20,35,0.34), stop:1 rgba(11,20,35,0.68));
         }
         #CardTitle {
             color: #f1f6fd;
             font-weight: 600;
-            font-size: 15px;
+            font-size: 16px;
         }
         #SettingsSectionTitle {
             color: #e9f2fb;
@@ -1599,8 +1741,8 @@ class MainWindow(QtWidgets.QMainWindow):
         QLabel#VersionWatermark {
             padding: 0 2px;
             background: transparent;
-            color: #8493a8;
-            font-size: 10px;
+            color: #b7c5d7;
+            font-size: 11px;
             font-weight: 500;
         }
         #FixedOutPath {
@@ -1612,8 +1754,30 @@ class MainWindow(QtWidgets.QMainWindow):
         }
 
         QLabel { color: #dbe5f2; }
-        QCheckBox { color: #dbe5f2; font-weight: 500; }
+        QCheckBox { color: #dbe5f2; font-weight: 500; spacing: 8px; }
         QCheckBox::indicator { width: 18px; height: 18px; }
+
+        QScrollArea#PanelScroll {
+            background: transparent;
+            border: 0;
+        }
+        QScrollArea#PanelScroll QScrollBar:vertical {
+            background: transparent;
+            width: 8px;
+        }
+        QScrollArea#PanelScroll QScrollBar::handle:vertical {
+            background: rgba(153, 169, 191, 0.45);
+            border-radius: 4px;
+            min-height: 24px;
+        }
+        QScrollArea#PanelScroll QScrollBar::add-page:vertical,
+        QScrollArea#PanelScroll QScrollBar::sub-page:vertical {
+            background: transparent;
+        }
+        QScrollArea#PanelScroll QScrollBar::add-line:vertical,
+        QScrollArea#PanelScroll QScrollBar::sub-line:vertical {
+            height: 0;
+        }
 
         QLineEdit, QPlainTextEdit, QComboBox, QListWidget {
             border-radius: 9px;
@@ -1622,7 +1786,7 @@ class MainWindow(QtWidgets.QMainWindow):
             background-color: #0b1423;
             color: #e3ebf5;
         }
-        QLineEdit:focus, QComboBox:focus {
+        QLineEdit:focus, QLineEdit[dropActive="true"], QComboBox:focus {
             border: 1px solid #36c9e8;
             background-color: #101d2d;
         }
@@ -1662,10 +1826,6 @@ class MainWindow(QtWidgets.QMainWindow):
             border: 1px solid rgba(0,220,255,0.40);
         }
 
-
-
-
-
         QPushButton {
             border-radius: 9px;
             padding: 8px 12px;
@@ -1675,7 +1835,7 @@ class MainWindow(QtWidgets.QMainWindow):
             color: #e0ebf8;
             font-weight: 600;
         }
-        QPushButton:hover { border-color: #4caac4; background-color: #264359; }
+        QPushButton:hover:enabled, QPushButton:focus { border-color: #4caac4; background: #264359; }
         QPushButton:pressed { background-color: #173144; }
 
         QPushButton:disabled {
@@ -1685,13 +1845,26 @@ class MainWindow(QtWidgets.QMainWindow):
         }
         QPushButton#QuickActionButton {
             padding: 6px 10px;
-            font-size: 11px;
+            font-size: 12px;
             font-weight: 500;
-            background-color: #152031;
+            background-color: #182335;
         }
-        QPushButton#QuickActionButton:hover {
-            border-color: rgba(54,201,232,0.45);
+        QPushButton#QuickActionButton:disabled {
+            background-color: #131c2a;
+            color: #738298;
+        }
+        QPushButton#QuickActionButton:hover:enabled,
+        QPushButton#QuickActionButton:focus {
+            border-color: #36c9e8;
             background-color: #1b3445;
+        }
+        QPushButton#QuickActionButton:checked {
+            border-color: #4b9bb1;
+            background-color: #23465a;
+            color: #ecfaff;
+        }
+        QPushButton#QuickActionButton:checked:focus {
+            border-color: #36c9e8;
         }
         QPushButton#ProviderSignInButton {
             background: #101827;
@@ -1701,9 +1874,9 @@ class MainWindow(QtWidgets.QMainWindow):
         }
         QPushButton#ProviderSignInButton:hover { border-color: #36c9e8; }
         QPushButton#ProviderSignInButton[signedIn="true"] {
-            background: #36c9e8;
-            color: #080d19;
-            border-color: #36c9e8;
+            background: #23465a;
+            color: #ecfaff;
+            border-color: #4b9bb1;
             font-weight: 600;
         }
         QPushButton#SettingsNavButton {
@@ -1720,19 +1893,19 @@ class MainWindow(QtWidgets.QMainWindow):
 
         #NeonCTA {
             background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                stop:0 #70e4f3, stop:0.48 #35c3e1, stop:1 #168daf);
-            border: 1px solid #8be7f3;
-            color: #071b26;
+                stop:0 #4856e5, stop:1 #23465a);
+            border: 1px solid #4b9bb1;
+            color: #ecfaff;
             font-weight: 700;
         }
-        #NeonCTA:hover:enabled {
-            background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                stop:0 #a0f1f6, stop:1 #2bb5d4);
+        #NeonCTA:hover:enabled, #NeonCTA:focus:enabled {
+            background: #4856e5;
+            border-color: #6bd7ec;
         }
         #NeonCTA:disabled {
-            background-color: #173745;
-            border: 1px solid #275060;
-            color: #8aa9b4;
+            background: #101827;
+            border: 1px solid #273348;
+            color: #738298;
         }
         #NeonCTA[cancelMode="true"] {
             background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
@@ -1746,12 +1919,13 @@ class MainWindow(QtWidgets.QMainWindow):
             border: 1px solid #273348;
             text-align: center;
             background-color: #0b1423;
-            color: #a9b8ca;
+            color: #e3ebf5;
+            font-weight: 600;
         }
         QProgressBar::chunk {
             border-radius: 7px;
             background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-                stop:0 #2daccf, stop:1 #69e2eb);
+                stop:0 #193344, stop:1 #23465a);
         }
 
         #SageIconBtn {
@@ -1772,12 +1946,16 @@ class MainWindow(QtWidgets.QMainWindow):
             border: 1px solid #40516a;
             color: #dbe5f2;
         }
-        #ModeImageBtn:checked, #ModeFolderBtn:checked {
-            background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                stop:0 #f2ce75, stop:1 #c89236);
-            border: 1px solid #f4d787;
-            color: #19202b;
+        #ModeImageBtn:hover, #ModeFolderBtn:hover {
+            background: #193344;
+            border-color: #4b9bb1;
         }
+        #ModeImageBtn:checked, #ModeFolderBtn:checked {
+            background: #23465a;
+            border: 1px solid #36c9e8;
+            color: #ecfaff;
+        }
+        #ModeImageBtn:focus, #ModeFolderBtn:focus { border-color: #6bd7ec; }
         QRadioButton#ThemeOption { color: #dbe5f2; font-size: 13px; padding: 8px; }
         QRadioButton#ThemeOption::indicator { width: 16px; height: 16px; background: #0b1423; border: 1px solid #4b9bb1; border-radius: 8px; }
         QRadioButton#ThemeOption::indicator:checked { background: #36c9e8; border-color: #36c9e8; }
@@ -1794,7 +1972,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_change_archive_storage.clicked.connect(self._change_archive_storage_location)  # type: ignore[arg-type]
         self.btn_open_current_source_image.clicked.connect(self._open_current_source_image)
         self.btn_open_current_generated_icon.clicked.connect(self._open_current_generated_icon)
+        self.btn_open_icons_folder.clicked.connect(lambda: _open_path(str(self.paths.icons_dir)))
+        self.btn_open_portfolio.clicked.connect(self._open_portfolio)
         self.chk_launch_tray_at_startup.toggled.connect(self._set_launch_tray_at_startup)
+        if IS_WINDOWS:
+            self.btn_windows_startup_apps.clicked.connect(self._open_windows_startup_apps)
+            app = QtWidgets.QApplication.instance()
+            if app is not None:
+                app.applicationStateChanged.connect(self._refresh_windows_startup_status)
+            self._refresh_windows_startup_status()
         self.chk_promote_image_copies.toggled.connect(
             lambda enabled: self._save_copy_preference(GenOps.PROMOTE_IMAGE_COPIES_KEY, enabled)
         )
@@ -1816,6 +2002,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # window decides how those actions map to app-level behavior.
         self.archive_sidebar.itemSelected.connect(self._on_archive_item_selected)
         self.archive_sidebar.openImageRequested.connect(self._open_archive_image)
+        self.archive_sidebar.iconPreviewRequested.connect(self._open_archive_icon_preview)
         self.archive_sidebar.showInFolderRequested.connect(self._show_archive_image_in_folder)
         self.archive_sidebar.duplicateRequested.connect(self._duplicate_archive_image)
         self.archive_sidebar.copyImageRequested.connect(self._copy_archive_image)
@@ -1893,6 +2080,14 @@ class MainWindow(QtWidgets.QMainWindow):
             self.view_stack.setCurrentWidget(self.page_settings)
         self._sync_view_chrome()
 
+    def _open_portfolio(self) -> None:
+        if not QtGui.QDesktopServices.openUrl(QtCore.QUrl(PORTFOLIO_URL)):
+            QtWidgets.QMessageBox.warning(
+                self,
+                APP_DISPLAY_NAME,
+                f"Could not open the portfolio in your browser.\n\n{PORTFOLIO_URL}",
+            )
+
     def _refresh_sign_in_buttons(self) -> None:
         self._settings.sync()
         for provider, button in self._sign_in_buttons.items():
@@ -1918,6 +2113,8 @@ class MainWindow(QtWidgets.QMainWindow):
             GenOps.save_launch_tray_at_startup(enabled, self._settings)
             state = "enabled" if enabled else "disabled"
             self._log(f"Tray startup {state}.")
+            if IS_WINDOWS:
+                self._refresh_windows_startup_status()
             return
 
         blocker = QtCore.QSignalBlocker(self.chk_launch_tray_at_startup)
@@ -1928,6 +2125,20 @@ class MainWindow(QtWidgets.QMainWindow):
             APP_DISPLAY_NAME,
             "Could not update the Windows startup setting for the tray.",
         )
+
+    def _refresh_windows_startup_status(self) -> None:
+        status = GenOps.windows_tray_startup_status()
+        labels = {
+            GenOps.WindowsStartupStatus.ENABLED: "Enabled in Windows",
+            GenOps.WindowsStartupStatus.DISABLED: "Disabled in Windows",
+            GenOps.WindowsStartupStatus.UNREGISTERED: "Unregistered in Windows",
+            GenOps.WindowsStartupStatus.UNKNOWN: "Check Windows settings",
+        }
+        self.lbl_windows_startup_status.setText(labels[status])
+
+    def _open_windows_startup_apps(self) -> None:
+        if not QtGui.QDesktopServices.openUrl(QtCore.QUrl("ms-settings:startupapps")):
+            QtWidgets.QMessageBox.warning(self, APP_DISPLAY_NAME, "Could not open Windows Startup Apps.")
 
     def _save_copy_preference(self, key: str, enabled: bool) -> None:
         self._settings.setValue(key, enabled)
@@ -1948,6 +2159,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_settings_archive_storage.setChecked(index == 0)
         self.btn_settings_image.setChecked(index == 1)
         self.btn_settings_themes.setChecked(index == 2)
+        self.btn_settings_about.setChecked(index == 3)
         self._sync_sign_in_status_monitor()
 
     def _sync_theme_selection(self, preference: str) -> None:
@@ -1979,9 +2191,12 @@ class MainWindow(QtWidgets.QMainWindow):
         if self._use_native_window_controls or self.isMaximized():
             self.clearMask()
             return
-        path = QtGui.QPainterPath()
-        rect = QtCore.QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        path.addRoundedRect(rect, 20, 20)
+        if self._theme.appearance == "Dark":
+            path = sapphire_outline(self.rect())
+        else:
+            path = QtGui.QPainterPath()
+            rect = QtCore.QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+            path.addRoundedRect(rect, 20, 20)
         region = QtGui.QRegion(path.toFillPolygon().toPolygon())
         self.setMask(region)
 
@@ -2008,9 +2223,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.archive_sidebar.set_current_path(candidate)
         self._update_workflow_actions()
 
-    def _rebuild_archive_watch_paths(self) -> None:
-        self._set_archive_watch_paths(set(GenOps.build_archive_storage_watch_paths(self.paths)))
-
     def _set_archive_watch_paths(self, desired_dirs: set[str]) -> None:
         existing_dirs = set(self._archive_fs_watcher.directories())
 
@@ -2023,30 +2235,24 @@ class MainWindow(QtWidgets.QMainWindow):
             self._archive_fs_watcher.addPaths(add_dirs)
 
     def _on_archive_storage_fs_changed(self, changed_path: str) -> None:
-        try:
-            Path(changed_path).resolve().relative_to(self.paths.icons_dir.resolve())
-        except Exception:
-            pass
-        else:
-            cleanup = GenOps.clean_generated_icons_dir(paths=self.paths, logfn=lambda s: self._log(s))
-            if cleanup.moved_images or cleanup.deleted_files:
-                self._rebuild_archive_watch_paths()
-        promoted, _ = GenOps.reconcile_image_copies(
-            paths=self.paths, directory=Path(changed_path), logfn=self._log
-        )
-        if promoted:
-            self._run_archive_maintenance_now("copy-promotion")
+        self._archive_changed_dirs.add(changed_path)
         self._refresh_archive_view()
 
     def _refresh_archive_view(self, immediate: bool = False) -> None:
         # Refresh is debounced so batch file activity and watcher storms do not
         # repeatedly rebuild the archive while the user is still interacting.
+        if self._close_when_idle:
+            return
         self._archive_refresh_pending = True
         self._archive_refresh_timer.start(0 if immediate else 300)
 
     def _begin_archive_refresh(self) -> None:
-        if self._archive_refresh_running:
+        if self._close_when_idle:
+            return
+        if self._archive_refresh_running or self._run_in_progress:
             self._archive_refresh_pending = True
+            return
+        if self._archive_changed_dirs and GenOps.is_archive_storage_paused():
             return
 
         self._archive_refresh_pending = False
@@ -2059,27 +2265,37 @@ class MainWindow(QtWidgets.QMainWindow):
             generation,
             self.paths,
             self.archive_sidebar.entry_signatures(),
+            tuple(self._archive_changed_dirs),
         )
+        self._archive_changed_dirs.clear()
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.finished.connect(self._on_archive_refresh_finished)
         worker.failed.connect(self._on_archive_refresh_failed)
-        worker.finished.connect(thread.quit)
-        worker.failed.connect(thread.quit)
+        worker.message.connect(self._log)
+        worker.done.connect(thread.quit)
         thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(self._finish_archive_refresh)
         thread.finished.connect(thread.deleteLater)
         self._archive_refresh_thread = thread
         self._archive_refresh_worker = worker
         thread.start()
 
-    def _clear_archive_refresh_worker(self) -> None:
+    @QtCore.Slot()
+    def _finish_archive_refresh(self) -> None:
+        # Keep the PySide wrappers alive through the finished callback.
+        _finished_refs = (self._archive_refresh_thread, self._archive_refresh_worker)
         self._archive_refresh_running = False
         self._archive_refresh_worker = None
         self._archive_refresh_thread = None
+        if self._close_when_idle:
+            if not self._run_in_progress:
+                QtCore.QTimer.singleShot(0, self.close)
+        elif self._archive_refresh_pending and not self._archive_refresh_timer.isActive():
+            self._refresh_archive_view(immediate=True)
 
     def _on_archive_refresh_finished(self, generation: int, snapshots: object, watch_paths: object) -> None:
-        self._clear_archive_refresh_worker()
-        if generation != self._archive_refresh_generation:
+        if generation != self._archive_refresh_generation or self._close_when_idle:
             return
 
         try:
@@ -2112,9 +2328,6 @@ class MainWindow(QtWidgets.QMainWindow):
             self._update_workflow_actions()
         except Exception as exc:
             self._log(f"WARN: Archive refresh apply failed: {type(exc).__name__}: {exc}", "WARN")
-
-        if self._archive_refresh_pending:
-            self._refresh_archive_view(immediate=True)
 
     def _begin_watched_image_conversion(self) -> None:
         if self._archive_refresh_running or self._archive_refresh_pending:
@@ -2150,12 +2363,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self._archive_auto_convert_timer.start(0)
 
     def _on_archive_refresh_failed(self, generation: int, message: str) -> None:
-        self._clear_archive_refresh_worker()
         if generation != self._archive_refresh_generation:
             return
         self._log(f"WARN: Archive refresh failed: {message}", "WARN")
-        if self._archive_refresh_pending:
-            self._refresh_archive_view(immediate=True)
 
     def _update_mode(self, *_args) -> None:
         try:
@@ -2347,6 +2557,16 @@ class MainWindow(QtWidgets.QMainWindow):
         viewer.raise_()
         viewer.activateWindow()
 
+    def _open_archive_icon_preview(self, path: Path) -> None:
+        source = Path(path)
+        if not source.is_file():
+            self._log(f"WARN: Source image is unavailable: {source}", "WARN")
+            return
+
+        self.archive_sidebar.show_icon_preview(
+            source, self.cmb_padding.currentText(), eng.quality_range(self.quality_preset())[1],
+        )
+
     def _show_archive_image_in_folder(self, path: Path) -> None:
         p = Path(path)
         if not p.exists():
@@ -2403,6 +2623,7 @@ class MainWindow(QtWidgets.QMainWindow):
         try:
             dst = eng.unique_path(p.parent / p.name)
             shutil.copy2(p, dst)
+            record_archive_addition(dst)
             try:
                 copy_record(p, dst)
             except (OSError, ValueError) as exc:
@@ -2537,6 +2758,7 @@ class MainWindow(QtWidgets.QMainWindow):
             "archive-storage-changed",
             "archive-storage-maintained",
             "archive-storage-relocated",
+            "archive-storage-resumed",
             "conversion-finished",
         }:
             self._refresh_archive_view()
@@ -2580,7 +2802,6 @@ class MainWindow(QtWidgets.QMainWindow):
             dlg.setLabelText(f"Relocating...\n{current}")
             QtWidgets.QApplication.processEvents()
 
-        old_images_dir = self.paths.images_dir
         result = GenOps.relocate_archive_storage(
             old_root,
             new_root,
@@ -2596,10 +2817,6 @@ class MainWindow(QtWidgets.QMainWindow):
 
         GenOps.save_archive_storage_root(new_root, self._settings)
         self._set_archive_storage_paths(new_root)
-        try:
-            copy_archive_records(old_images_dir, self.paths.images_dir)
-        except (OSError, ValueError) as exc:
-            self._log(f"WARN: Could not copy all image prompt details: {exc}", "WARN")
         self._lock_output_to_canonical()
         self._refresh_archive_view()
         current_input = self.edit_input.text().strip()
@@ -2639,8 +2856,6 @@ class MainWindow(QtWidgets.QMainWindow):
     def _finish_visibility_fades(self) -> None:
         if self._progress_opacity.opacity() <= 0.01 and not self._run_in_progress:
             self.bar.hide()
-        if self._detail_opacity.opacity() <= 0.01 and not self._run_in_progress:
-            self.result_detail.hide()
         if (
             self._completion_display_state == "fading"
             and self.bar.isHidden()
@@ -2651,23 +2866,42 @@ class MainWindow(QtWidgets.QMainWindow):
         self._completion_idle_timer.stop()
         self._completion_display_state = "none"
         self._progress_fade.stop()
-        self._detail_fade.stop()
         self._progress_opacity.setOpacity(0.0)
-        self._detail_opacity.setOpacity(0.0)
         self.bar.hide()
-        self.result_detail.hide()
-        self.result_detail.clear()
+
+    def _update_status_fade(self, progress: float) -> None:
+        self._status_opacity.setOpacity(1.0 - progress)
+        self._detail_opacity.setOpacity(1.0 - progress)
+
+    def _set_status(self, status: str, detail: str = "") -> None:
+        self._status_fade.stop()
+        self._update_status_fade(0.0)
+        self.status_line.setText(status)
+        self.status_line.show()
+        self.result_detail.setText(detail)
+        self.result_detail.setVisible(bool(detail))
+        self._status_fade.start()
 
     def _show_completion(self, status: str, detail: str) -> None:
-        self.status_line.setText(status)
-        self.result_detail.setText(detail)
+        self._set_status(status, detail)
         self._completion_display_state = "visible"
-        if detail:
-            self._detail_opacity.setOpacity(0.0)
-            self._animate_visibility(
-                self.result_detail, self._detail_opacity, self._detail_fade, True
-            )
         self._completion_idle_timer.start()
+
+    def _remember_conversion_result(
+        self, status: str, result: GenOps.ConversionResult | None, error: str | None = None,
+    ) -> None:
+        lines = [status]
+        if result is None:
+            lines.extend(["Counts are unavailable.", "", error or "The conversion did not return a result."])
+        else:
+            lines.append(f"Created {result.converted}    Skipped {result.skipped}    Failed {result.failed}")
+            if result.failed_paths:
+                lines.extend(["", "Failed files"])
+                lines.extend(str(path) for path in result.failed_paths)
+            elif not result.ok and not result.cancelled:
+                lines.extend(["", result.message.removeprefix("ERR: ")])
+        self.conversion_summary.setPlainText("\n".join(lines))
+        self.btn_last_result.show()
 
     def _fade_completed_display(self) -> None:
         if self._run_in_progress or self._completion_display_state != "visible":
@@ -2676,14 +2910,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self._animate_visibility(self.bar, self._progress_opacity, self._progress_fade, False)
 
     def _start_operation(self, kind: str, work: Callable[..., object], status: str) -> None:
-        if self._run_in_progress:
+        if self._run_in_progress or self._close_when_idle:
             return
         self._clear_completion_display()
         self._run_in_progress = True
         self._operation_kind = kind
         self._operation_result = None
         self._operation_error = None
-        self.status_line.setText(status)
+        self._set_status(status)
         if kind == "conversion":
             self.bar.setRange(0, 100)
             self.bar.setValue(0)
@@ -2708,7 +2942,7 @@ class MainWindow(QtWidgets.QMainWindow):
         thread.start()
 
     def _on_operation_progress(self, done: int, total: int, current: str) -> None:
-        self.status_line.setText(current)
+        self._set_status(current)
         self.bar.setValue(int((done * 100) / max(1, total)))
 
     def _on_operation_result(self, result: object) -> None:
@@ -2735,13 +2969,14 @@ class MainWindow(QtWidgets.QMainWindow):
             self._log(f"ERR: {kind} failed: {error or 'No result returned.'}", "ERR")
             if kind == "conversion":
                 self._show_completion("Failed.", "The conversion could not finish. See the log for details.")
+                self._remember_conversion_result("Failed.", None, error)
             else:
-                self.status_line.setText(f"ERR: {kind} failed.")
+                self._set_status(f"ERR: {kind} failed.")
         elif kind == "conversion":
             if result.ok:
                 self.bar.setValue(100)
                 self._show_completion("Done.", result.message)
-            elif "cancel" in result.message.casefold():
+            elif result.cancelled:
                 counts = []
                 if result.converted:
                     counts.append(f"{result.converted} icon{'s' if result.converted != 1 else ''} created.")
@@ -2754,6 +2989,7 @@ class MainWindow(QtWidgets.QMainWindow):
             else:
                 status = "Finished with errors." if result.converted or result.skipped else "Failed."
                 self._show_completion(status, result.message.removeprefix("ERR: "))
+            self._remember_conversion_result(self.status_line.text(), result)
             if result.converted > 0:
                 self.archive_sidebar.expand()
         elif kind == "maintenance":
@@ -2763,7 +2999,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 f"orphans_removed={result.orphan_icons_removed} errors={result.errors}",
                 "ERR" if result.errors else "INFO",
             )
-            self.status_line.setText(
+            self._set_status(
                 f"Archive update finished with {result.errors} error(s)." if result.errors else "Ready."
             )
         elif kind == "startup":
@@ -2778,13 +3014,13 @@ class MainWindow(QtWidgets.QMainWindow):
                     "Startup scan complete. "
                     f"Imported={result.mirrored_into_archive + result.moved_from_icons} "
                     f"Converted={result.converted} "
-                    f"Deleted={result.deleted_orphans + result.deleted_from_icons}"
+                    f"Quarantined={result.deleted_orphans} ExpiredTempFiles={result.deleted_from_icons}"
                 )
+            summary = f"{result.converted} icon{'s' if result.converted != 1 else ''} updated at startup."
             if result.errors:
-                self._log(f"Archive update incomplete: {result.errors} error(s).", "ERR")
-                self.status_line.setText(f"Archive update incomplete: {result.errors} error(s).")
-            else:
-                self.status_line.setText("Ready.")
+                summary += f" {result.errors} error{'s' if result.errors != 1 else ''}."
+                self._log(summary, "ERR")
+            self._set_status(summary)
 
         if self._close_when_idle:
             QtCore.QTimer.singleShot(0, self.close)
@@ -2801,7 +3037,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._operation_thread.requestInterruption()
         self.btn_run.setText("Cancelling…")
         self.btn_run.setEnabled(False)
-        self.status_line.setText("Cancelling…")
+        self._set_status("Cancelling…")
         self._log("Cancel requested.", "WARN")
 
     def _set_run_ui_enabled(self, enabled: bool) -> None:
@@ -2939,38 +3175,26 @@ class MainWindow(QtWidgets.QMainWindow):
             self._update_window_shape()
         except Exception:
             pass
+        self.title_bar.set_workspace_height(max(52, min(112, round(event.size().height() * 72 / 760))))
         super().resizeEvent(event)
 
     def closeEvent(self, event) -> None:
-        if self._run_in_progress:
-            self._close_when_idle = True
+        self._close_when_idle = True
+        self._events_timer.stop()
+        self._archive_refresh_timer.stop()
+        self._archive_auto_convert_timer.stop()
+        if self._run_in_progress or self._archive_refresh_running:
             if self._operation_kind == "conversion":
                 self._cancel()
+            if self._archive_refresh_thread is not None:
+                self._archive_refresh_thread.requestInterruption()
             event.ignore()
             return
         self._completion_idle_timer.stop()
         self._progress_fade.stop()
-        self._detail_fade.stop()
+        self._status_fade.stop()
         if hasattr(self, "state"):
             self.state.flush_pending_save(self)
-        try:
-            self._events_timer.stop()
-        except Exception:
-            pass
-        try:
-            self._archive_refresh_timer.stop()
-        except Exception:
-            pass
-        self._archive_auto_convert_timer.stop()
-        try:
-            if self._archive_refresh_thread is not None:
-                self._archive_refresh_thread.requestInterruption()
-                self._archive_refresh_thread.quit()
-                if not self._archive_refresh_thread.wait(2000):
-                    self._archive_refresh_thread.terminate()
-                    self._archive_refresh_thread.wait(1000)
-        except Exception:
-            pass
         GenOps.reconcile_image_copies(paths=self.paths, on_start_or_close=True, logfn=self._log)
         super().closeEvent(event)
 

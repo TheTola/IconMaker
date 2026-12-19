@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import sys
 import time
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Callable, List, Sequence
 
@@ -22,9 +24,11 @@ from PySide6 import QtCore
 
 import Gen2 as eng
 import GenLog
-from AppIdentity import APP_NAME, APP_ORG
+from AppIdentity import APP_EXECUTABLE_NAME, APP_NAME, APP_ORG
 from Gen2 import EnginePaths, ScanReport
-from GenFolderIcons import ensure_iconmaker_folder_icons, is_folder_icon_metadata
+from GenFolderIcons import ensure_iconmaker_folder_icons
+from GenName import move_file_without_overwrite
+from GeneratedImageInfo import copy_archive_records, record_archive_addition
 
 EVENT_SEQ_KEY = "app_events/seq"
 EVENT_TYPE_KEY = "app_events/type"
@@ -41,8 +45,18 @@ REMOVE_EXTRA_IMAGE_COPIES_KEY = "archive/remove_extra_copies"
 ARCHIVE_STORAGE_PAUSE_KEY = "app_state/archive_storage_pause"
 ARCHIVE_STORAGE_PAUSE_REASON_KEY = "app_state/archive_storage_pause_reason"
 WINDOWS_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+WINDOWS_STARTUP_APPROVAL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+WINDOWS_INSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{05A985C7-DBA1-447B-B28A-90EF582B82C5}_is1"
+_ICON_TEMP_NAME = re.compile(rf"{re.escape(eng.ICON_WRITE_TEMP_PREFIX)}[a-z0-9_]{{8}}\.tmp")
 
 ProgressCB = Callable[[int, int, str], None]
+
+
+class WindowsStartupStatus(Enum):
+    ENABLED = "enabled"
+    DISABLED = "disabled"
+    UNREGISTERED = "unregistered"
+    UNKNOWN = "unknown"
 
 
 @dataclass(frozen=True)
@@ -88,6 +102,8 @@ class ConversionResult:
     skipped: int
     failed: int
     message: str
+    failed_paths: tuple[Path, ...] = ()
+    cancelled: bool = False
 
 
 @dataclass(frozen=True)
@@ -205,22 +221,78 @@ def reconcile_image_copies(
     )
 
 
-def _startup_launcher_command() -> str:
-    """
-    Build the startup command that launches only the tray worker.
-
-    Frozen runs use the packaged executable. Source runs fall back to the local
-    Python interpreter plus the project launcher so development sessions can
-    still exercise startup behavior.
-    """
+def _startup_launcher_command(current_command: str = "") -> str:
+    """Prefer the installed tray when running IconForge from source."""
     if getattr(sys, "frozen", False):
         return f'"{Path(sys.executable).resolve()}" --mode tray'
+
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, WINDOWS_INSTALL_KEY) as key:
+            location, _ = winreg.QueryValueEx(key, "InstallLocation")
+        if isinstance(location, str) and location:
+            installed = Path(location) / APP_EXECUTABLE_NAME
+            if installed.is_absolute() and installed.is_file():
+                return f'"{installed.resolve()}" --mode tray'
+    except OSError:
+        pass
+
+    local_app_data = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    installed = local_app_data / "Programs" / APP_NAME / APP_EXECUTABLE_NAME
+    if installed.is_absolute() and installed.is_file():
+        return f'"{installed.resolve()}" --mode tray'
+
+    if current_command.startswith('"'):
+        filename, _, arguments = current_command[1:].partition('"')
+        previous = Path(filename)
+        if (
+            arguments.strip() == "--mode tray"
+            and previous.name.casefold() == APP_EXECUTABLE_NAME.casefold()
+            and previous.is_absolute()
+            and previous.is_file()
+        ):
+            return current_command
 
     base = Path(__file__).resolve().parent
     launcher = base / "IconMakerMaster.py"
     if not launcher.exists():
         launcher = base / "IconMaker.py"
     return f'"{Path(sys.executable).resolve()}" "{launcher.resolve()}" --mode tray'
+
+
+def windows_tray_startup_status() -> WindowsStartupStatus:
+    """Read the tray registration and the separate Windows Startup Apps choice."""
+    if os.name != "nt":
+        return WindowsStartupStatus.UNKNOWN
+
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, WINDOWS_RUN_KEY) as key:
+            command, _ = winreg.QueryValueEx(key, APP_NAME)
+        if not isinstance(command, str) or not command.strip():
+            return WindowsStartupStatus.UNREGISTERED
+    except FileNotFoundError:
+        return WindowsStartupStatus.UNREGISTERED
+    except OSError:
+        return WindowsStartupStatus.UNKNOWN
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, WINDOWS_STARTUP_APPROVAL_KEY) as key:
+            approval, value_type = winreg.QueryValueEx(key, APP_NAME)
+    except FileNotFoundError:
+        return WindowsStartupStatus.ENABLED
+    except OSError:
+        return WindowsStartupStatus.UNKNOWN
+
+    if value_type == winreg.REG_BINARY and isinstance(approval, bytes) and len(approval) >= 4:
+        state = int.from_bytes(approval[:4], "little")
+        if state in (2, 6):
+            return WindowsStartupStatus.ENABLED
+        if state in (3, 7):
+            return WindowsStartupStatus.DISABLED
+    return WindowsStartupStatus.UNKNOWN
 
 
 def apply_launch_tray_at_startup(
@@ -242,14 +314,22 @@ def apply_launch_tray_at_startup(
     try:
         import winreg
 
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, WINDOWS_RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
-            if should_enable:
-                winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, _startup_launcher_command())
-            else:
+        if should_enable:
+            access = winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, WINDOWS_RUN_KEY, 0, access) as key:
                 try:
-                    winreg.DeleteValue(key, APP_NAME)
+                    current, current_type = winreg.QueryValueEx(key, APP_NAME)
                 except FileNotFoundError:
-                    pass
+                    current, current_type = "", None
+                command = _startup_launcher_command(current if isinstance(current, str) else "")
+                if command != current or current_type != winreg.REG_SZ:
+                    winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, command)
+        else:
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, WINDOWS_RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+                    winreg.DeleteValue(key, APP_NAME)
+            except FileNotFoundError:
+                pass
         return True
     except Exception as exc:
         _ops_log(f"startup registration failed: {type(exc).__name__}: {exc}", level="error")
@@ -342,10 +422,11 @@ def clean_generated_icons_dir(
     *,
     paths: EnginePaths,
     logfn: Callable[[str], None] | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> GeneratedIconsCleanupResult:
-    """
-    Move misplaced images out of Icons and delete all other non-.ico files.
-    """
+    """Return misplaced images to the archive and remove expired icon temporary files."""
+    if is_cancelled and is_cancelled():
+        return GeneratedIconsCleanupResult(0, 0, 0)
     try:
         paths.images_dir.mkdir(parents=True, exist_ok=True)
         paths.icons_dir.mkdir(parents=True, exist_ok=True)
@@ -355,10 +436,14 @@ def clean_generated_icons_dir(
         return GeneratedIconsCleanupResult(0, 0, 1)
 
     try:
-        files = sorted(
-            (path for path in paths.icons_dir.rglob("*") if path.is_file()),
-            key=lambda path: str(path).casefold(),
-        )
+        files: list[Path] = []
+        for path in paths.icons_dir.rglob("*"):
+            if is_cancelled and is_cancelled():
+                return GeneratedIconsCleanupResult(0, 0, 0)
+            if path.suffix.lower() in eng.IMAGE_EXTS or _ICON_TEMP_NAME.fullmatch(path.name):
+                if path.is_file() and not path.is_symlink():
+                    files.append(path)
+        files.sort(key=lambda path: str(path).casefold())
     except Exception as exc:
         if logfn:
             logfn(f"Icon folder cleanup failed: {type(exc).__name__}: {exc}")
@@ -368,31 +453,23 @@ def clean_generated_icons_dir(
     deleted_files = 0
     failed_files = 0
     for path in files:
-        if is_folder_icon_metadata(path):
-            continue
-        if path.suffix.lower() == ".ico":
-            continue
-        if path.name.startswith(eng.ICON_WRITE_TEMP_PREFIX) and path.suffix == ".tmp":
-            try:
-                if time.time() - path.stat().st_mtime < 24 * 60 * 60:
-                    continue
-            except FileNotFoundError:
-                continue
-
+        if is_cancelled and is_cancelled():
+            break
         try:
             if path.suffix.lower() in eng.IMAGE_EXTS:
                 relative = path.relative_to(paths.icons_dir)
                 target = eng.unique_path(paths.images_dir / relative)
                 target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(path), str(target))
+                move_file_without_overwrite(path, target)
+                record_archive_addition(target)
                 moved_images += 1
                 if logfn:
                     logfn(f"Moved misplaced image: {path} -> {target}")
-            else:
-                path.unlink(missing_ok=True)
+            elif time.time() - path.stat().st_mtime >= 24 * 60 * 60:
+                path.unlink()
                 deleted_files += 1
                 if logfn:
-                    logfn(f"Deleted invalid icon-library file: {path}")
+                    logfn(f"Deleted expired icon temporary file: {path}")
         except FileNotFoundError:
             continue
         except Exception as exc:
@@ -450,9 +527,8 @@ def run_archive_maintenance(
     Run maintenance against managed archive storage.
 
     Maintenance normalizes source-image names inside managed storage, generates
-    missing icons (or rebuilds them when overwrite is requested), and removes
-    orphaned icons. External originals
-    are never renamed or deleted here.
+    missing icons (or rebuilds them when overwrite is requested), and moves
+    orphaned icons to quarantine.
     """
     reconcile_image_copies(paths=paths, logfn=logfn)
     cleanup = clean_generated_icons_dir(paths=paths, logfn=logfn)
@@ -464,7 +540,7 @@ def run_archive_maintenance(
         autocrop=autocrop,
         logfn=logfn,
         remove_orphans=True,
-        orphan_action="delete",
+        orphan_action="quarantine",
     )
     changed_converted = 0
     changed_errors = 0
@@ -475,7 +551,7 @@ def run_archive_maintenance(
         try:
             target = eng.archive_icon_path_for_source_image(source, paths=paths)
             ok, message = eng.make_ico(
-                source, target, sizes=sizes, overwrite=True,
+                source, target, sizes=sizes, overwrite=False, refresh_stale=True,
                 padding_mode=padding_mode, autocrop=autocrop, logfn=logfn,
             )
         except Exception as exc:
@@ -486,11 +562,11 @@ def run_archive_maintenance(
                 logfn(f"ERR: Could not update changed image {source.name}: {message}")
         elif not message.startswith("SKIP:"):
             changed_converted += 1
-    if changed_converted or changed_errors:
+    if changed_converted or changed_errors or cleanup.failed_files:
         report = ScanReport(
             scanned=report.scanned,
             converted=report.converted + changed_converted,
-            errors=report.errors + changed_errors,
+            errors=report.errors + changed_errors + cleanup.failed_files,
             orphan_icons_removed=report.orphan_icons_removed,
             normalized_moves=report.normalized_moves,
         )
@@ -579,7 +655,8 @@ def relocate_archive_storage(
         plan.target_root.mkdir(parents=True, exist_ok=True)
         target_paths.images_dir.mkdir(parents=True, exist_ok=True)
         target_paths.icons_dir.mkdir(parents=True, exist_ok=True)
-        source_images_dir = EnginePaths.from_archive_storage_root(plan.source_root).images_dir
+        source_paths = EnginePaths.from_archive_storage_root(plan.source_root)
+        source_images_dir = source_paths.images_dir
         for dirpath, _dirnames, _filenames in os.walk(source_images_dir):
             (plan.target_root / Path(dirpath).relative_to(plan.source_root)).mkdir(parents=True, exist_ok=True)
         for src_file in plan.source_files:
@@ -613,6 +690,13 @@ def relocate_archive_storage(
 
         if plan_archive_storage_relocation(plan.source_root, plan.target_root).source_files != plan.source_files:
             return ArchiveStorageRelocationResult(False, False, False, copied, "Archive changed during relocation; source retained.")
+
+        try:
+            copy_archive_records(
+                source_images_dir, target_paths.images_dir, archive_images=eng.list_archive_source_images(source_paths),
+            )
+        except (OSError, ValueError) as exc:
+            _ops_log(f"Could not copy all Archive image metadata: {exc}", level="warning")
 
         if delete_source:
             shutil.rmtree(source_images_dir)
@@ -662,11 +746,23 @@ def run_conversion(
 
     converted = 0
     skipped = 0
-    failed = 0
+    failed_paths: list[Path] = []
     first_failure = ""
+
+    def result_for(message: str, *, stopped: bool = False) -> ConversionResult:
+        return ConversionResult(
+            ok=not failed_paths and not stopped,
+            converted=converted,
+            skipped=skipped,
+            failed=len(failed_paths),
+            message=message,
+            failed_paths=tuple(failed_paths),
+            cancelled=stopped,
+        )
+
     def process_batch(batch: List[Path], *, source_root: Path | None, overwrite_first: bool,
                       progress_start: int, progress_span: int) -> bool:
-        nonlocal converted, skipped, failed, first_failure
+        nonlocal converted, skipped, first_failure
         total = len(batch)
         progress_total = total * 2 if request.mirror else total
 
@@ -690,7 +786,7 @@ def run_conversion(
                         unique_on_collision=True,
                     )
                 except Exception as exc:
-                    failed += 1
+                    failed_paths.append(source_image)
                     if not first_failure:
                         first_failure = f"{source_image.name}: {type(exc).__name__}: {exc}"
                     _ops_log(
@@ -700,16 +796,16 @@ def run_conversion(
                     if logfn:
                         logfn(f"ERR: Import failed: {source_image}: {type(exc).__name__}: {exc}")
                     continue
-                if cancelled():
-                    return True
                 if not mirrored:
-                    failed += 1
+                    failed_paths.append(source_image)
                     if not first_failure:
                         first_failure = f"{source_image.name}: Could not import image into archive storage."
                     if logfn:
                         logfn(f"ERR: Import failed: {source_image}")
                     continue
                 conversion_jobs.append((idx, Path(mirrored)))
+                if cancelled():
+                    return True
         else:
             conversion_jobs = [(idx, Path(image)) for idx, image in enumerate(batch, start=1)]
 
@@ -745,14 +841,14 @@ def run_conversion(
             elif ok:
                 converted += 1
             else:
-                failed += 1
+                failed_paths.append(batch[idx - 1])
                 if not first_failure:
                     first_failure = f"{source_image.name}: {message.removeprefix('ERR: ')}"
                 _ops_log(f"Conversion failed: {source_image}: {message}", level="error")
             progress(progress_done + 1, current_status)
             if cancelled():
                 return True
-        return False
+        return cancelled()
 
     is_file = input_path.is_file()
     if process_batch(
@@ -762,10 +858,10 @@ def run_conversion(
         progress_start=0,
         progress_span=40 if is_file else 100,
     ):
-        return ConversionResult(False, converted, skipped, failed, "Stopped by cancel.")
+        return result_for("Stopped by cancel.", stopped=True)
     if is_file:
         if cancelled():
-            return ConversionResult(False, converted, skipped, failed, "Stopped by cancel.")
+            return result_for("Stopped by cancel.", stopped=True)
         _safe_progress(progress_cb, 40, 100, f"Scanning folder: {input_path.parent}")
         # This scan follows the selected image's conversion and does not use
         # the background watcher or its configured state.
@@ -779,7 +875,7 @@ def run_conversion(
             siblings, source_root=None, overwrite_first=False,
             progress_start=40, progress_span=60,
         ):
-            return ConversionResult(False, converted, skipped, failed, "Stopped by cancel.")
+            return result_for("Stopped by cancel.", stopped=True)
         _safe_progress(progress_cb, 100, 100, "Folder scan complete.")
 
     details = []
@@ -787,7 +883,8 @@ def run_conversion(
         details.append(f"{converted} icon{'s' if converted != 1 else ''} created.")
     if skipped:
         details.append(f"{skipped} file{'s' if skipped != 1 else ''} skipped.")
-    if failed:
+    if failed_paths:
+        failed = len(failed_paths)
         details.append(f"{failed} conversion{'s' if failed != 1 else ''} failed.")
         details.append(f"First error: {first_failure}")
     message = " ".join(details) or "No icons created."
@@ -795,4 +892,4 @@ def run_conversion(
         logfn(message)
     _ops_log(f"conversion finished: {message}")
     publish_app_event("conversion-finished", message)
-    return ConversionResult(failed == 0, converted, skipped, failed, message)
+    return result_for(message)

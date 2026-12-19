@@ -6,7 +6,7 @@ from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from AppTheme import theme_css, theme_manager
+from AppTheme import theme_manager
 
 
 ARTWORK_PATH = Path(__file__).resolve().parent / "assets" / "iconner.png"
@@ -65,6 +65,7 @@ class GeneratorLoading(QtWidgets.QWidget):
         self.progress.setVisible(not failed)
 
     def _apply_theme(self, *_args) -> None:
+        c = theme_manager().colors
         if not self.artwork.isNull():
             pixmap = self.artwork.scaled(82, 82, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
             if self.provider in {"ChatGPT", "Codex"}:
@@ -73,16 +74,15 @@ class GeneratorLoading(QtWidgets.QWidget):
                 painter = QtGui.QPainter(tinted)
                 painter.drawPixmap(0, 0, pixmap)
                 painter.setCompositionMode(QtGui.QPainter.CompositionMode_SourceIn)
-                painter.fillRect(tinted.rect(), QtGui.QColor("#fdfefe"))
+                painter.fillRect(tinted.rect(), QtGui.QColor(c.text))
                 painter.end()
                 pixmap = tinted
             self.artwork_label.setPixmap(pixmap)
-        self.setStyleSheet(theme_css("""
-            QWidget#GeneratorLoading { background: #101827; border: 1px solid #273348; border-radius: 16px; }
-            QLabel#GeneratorLoadingHeading { color: #e9f2fb; background: transparent; font-size: 21px; font-weight: 650; }
-            QLabel#GeneratorLoadingDetail { color: #a9b8ca; background: transparent; font-size: 12px; }
-            QProgressBar#GeneratorLoadingProgress { background: #0b1423; border: 1px solid #273348; border-radius: 5px; height: 8px; }
-            QProgressBar#GeneratorLoadingProgress::chunk { background: #36c9e8; border-radius: 4px; }
-        """) + """
-            QLabel#GeneratorArtwork { background: #10243e; border: 1px solid #168daf; border-radius: 22px; }
+        self.setStyleSheet(f"""
+            QWidget#GeneratorLoading {{ background: {c.panel}; border: 1px solid {c.border}; border-radius: 16px; }}
+            QLabel#GeneratorLoadingHeading {{ color: {c.text}; background: transparent; font-size: 21px; font-weight: 650; }}
+            QLabel#GeneratorLoadingDetail {{ color: {c.muted}; background: transparent; font-size: 12px; }}
+            QProgressBar#GeneratorLoadingProgress {{ background: {c.field}; border: 1px solid {c.border}; border-radius: 5px; height: 8px; }}
+            QProgressBar#GeneratorLoadingProgress::chunk {{ background: {c.accent}; border-radius: 4px; }}
+            QLabel#GeneratorArtwork {{ background: {c.raised}; border: 1px solid {c.border_strong}; border-radius: 22px; }}
         """)

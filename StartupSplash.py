@@ -3,25 +3,25 @@
 from __future__ import annotations
 
 import math
-import random
 import sys
 from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from AppAmbient import NightSky
 from AppIdentity import apply_qt_application_identity
-from AppTheme import theme_manager
+from AppTheme import THEMES, theme_manager
+from PlanetSkies import choose_launch_sky
+from SapphireFrame import SapphireFrame, sapphire_outline
 
 
 ARTWORK_PATH = Path(__file__).resolve().parent / "assets" / "startup-hologram.png"
+SWEEP_PATH = ARTWORK_PATH.with_name("startup-hologram-sweep.webp")
 CANVAS_WIDTH = 700
 CANVAS_HEIGHT = 740
-FADE_IN_PART = 0.075
-FADE_OUT_PART = 0.10
-
-
-def choose_startup_duration_ms() -> int:
-    return 4000 + random.SystemRandom().randint(1, 1000)
+FADE_IN_MS = 220
+FADE_OUT_MS = 140
+PULSE_PERIOD_MS = 1800
 
 
 def _smoothstep(value: float) -> float:
@@ -32,14 +32,15 @@ def _smoothstep(value: float) -> float:
 class StartupSplash(QtWidgets.QWidget):
     firstFrameShown = QtCore.Signal()
 
-    def __init__(self, duration_ms: int, appearance: str) -> None:
+    def __init__(self, appearance: str) -> None:
         super().__init__(None, QtCore.Qt.SplashScreen | QtCore.Qt.FramelessWindowHint)
         artwork = QtGui.QPixmap(str(ARTWORK_PATH))
         if artwork.isNull():
             raise FileNotFoundError(f"Startup artwork is unavailable: {ARTWORK_PATH}")
 
-        self.duration_ms = duration_ms
         self._appearance = appearance
+        self._sky = NightSky()
+        self._frame = SapphireFrame()
         artwork_ratio = max(1.0, self.devicePixelRatioF())
         self._artwork = artwork.scaled(
             round(540 * artwork_ratio),
@@ -48,11 +49,12 @@ class StartupSplash(QtWidgets.QWidget):
             QtCore.Qt.SmoothTransformation,
         )
         self._artwork.setDevicePixelRatio(artwork_ratio)
+        self._sweep = QtGui.QMovie(str(SWEEP_PATH), parent=self)
         self._clock = QtCore.QElapsedTimer()
         self._started = False
         self._finished = False
         self._main_window: QtWidgets.QWidget | None = None
-        self._pulse_start_ms = round(duration_ms * FADE_IN_PART)
+        self._ready_ms: int | None = None
         self._frame_timer = QtCore.QTimer(self)
         self._frame_timer.setTimerType(QtCore.Qt.PreciseTimer)
         self._frame_timer.setInterval(16)
@@ -78,12 +80,17 @@ class StartupSplash(QtWidgets.QWidget):
 
     def set_main_window(self, window: QtWidgets.QWidget) -> None:
         self._main_window = window
+        self._ready_ms = self.elapsed_ms
         self._advance()
 
     def abort(self) -> None:
         self._finished = True
         self._frame_timer.stop()
         self.close()
+
+    def _start_sweep(self) -> None:
+        if not self._finished and self._sweep.isValid():
+            self._sweep.start()
 
     def _make_text_paths(self) -> tuple[QtGui.QPainterPath, ...]:
         families = set(QtGui.QFontDatabase.families())
@@ -113,7 +120,8 @@ class StartupSplash(QtWidgets.QWidget):
         if self._main_window is None:
             return
         available = self.screen().availableGeometry()
-        size = self._main_window.size().expandedTo(self._main_window.minimumSize())
+        size = self._main_window.size().boundedTo(available.size()).expandedTo(self._main_window.minimumSize())
+        self._main_window.resize(size)
         center = self.frameGeometry().center()
         x = max(available.left(), min(center.x() - size.width() // 2, available.right() - size.width() + 1))
         y = max(available.top(), min(center.y() - size.height() // 2, available.bottom() - size.height() + 1))
@@ -126,37 +134,25 @@ class StartupSplash(QtWidgets.QWidget):
         if not self._started or self._finished:
             return
         elapsed = self.elapsed_ms
-        progress = min(1.0, elapsed / self.duration_ms)
-
-        if progress < FADE_IN_PART:
-            opacity = max(0.08, _smoothstep(progress / FADE_IN_PART))
-        elif self._main_window is not None and progress >= 1.0 - FADE_OUT_PART:
-            opacity = 1.0 - _smoothstep((progress - (1.0 - FADE_OUT_PART)) / FADE_OUT_PART)
-        else:
-            opacity = 1.0
-        self.setWindowOpacity(opacity)
-        self.update()
-
-        if elapsed >= self.duration_ms and self._main_window is not None:
+        ready_ms = self._ready_ms
+        if ready_ms is not None and elapsed - ready_ms >= FADE_OUT_MS:
             self._finished = True
             self._frame_timer.stop()
             self.close()
             QtWidgets.QApplication.instance().setQuitOnLastWindowClosed(True)
             self._show_main()
+            return
+
+        fade_in_time = elapsed if ready_ms is None else ready_ms
+        opacity = max(0.08, _smoothstep(fade_in_time / FADE_IN_MS))
+        if ready_ms is not None:
+            opacity *= 1.0 - _smoothstep((elapsed - ready_ms) / FADE_OUT_MS)
+        self.setWindowOpacity(opacity)
+        self.update()
 
     def _paint_underglow(self, painter: QtGui.QPainter) -> None:
-        elapsed = self.elapsed_ms
-        fade_out_start = self.duration_ms * (1.0 - FADE_OUT_PART)
-        if elapsed <= self._pulse_start_ms:
-            pulse = 0.0
-        else:
-            pulse_range = max(1.0, fade_out_start - self._pulse_start_ms)
-            phase = (elapsed - self._pulse_start_ms) / pulse_range
-            if self._main_window is None and phase > 1.0:
-                phase %= 1.0
-            else:
-                phase = min(1.0, phase)
-            pulse = (1.0 - math.cos(4.0 * math.pi * phase)) / 2.0
+        phase = max(0, self.elapsed_ms - FADE_IN_MS) / PULSE_PERIOD_MS
+        pulse = (1.0 - math.cos(2.0 * math.pi * phase)) / 2.0
         strength = 0.32 + 0.68 * pulse
         spread = 1.0 + 0.18 * pulse
 
@@ -164,27 +160,25 @@ class StartupSplash(QtWidgets.QWidget):
         painter.translate(CANVAS_WIDTH / 2, 658)
         painter.scale(235 * spread, 66 * spread)
         glow = QtGui.QRadialGradient(QtCore.QPointF(0, 0), 1)
-        glow.setColorAt(0, QtGui.QColor(31, 159, 255, round(108 * strength)))
-        glow.setColorAt(0.42, QtGui.QColor(39, 168, 255, round(49 * strength)))
-        glow.setColorAt(1, QtGui.QColor(39, 168, 255, 0))
+        tint = QtGui.QColor(THEMES[self._appearance].accent)
+        for position, alpha in ((0, 108), (0.42, 49), (1, 0)):
+            tint.setAlpha(round(alpha * strength))
+            glow.setColorAt(position, tint)
         painter.setPen(QtCore.Qt.NoPen)
         painter.setBrush(glow)
         painter.drawEllipse(QtCore.QRectF(-1, -1, 2, 2))
         painter.restore()
 
     def _paint_text(self, painter: QtGui.QPainter) -> None:
-        light = self._appearance == "Light"
-        cores = (
-            QtGui.QColor("#174a76" if light else "#f0fbff"),
-            QtGui.QColor("#2e678e" if light else "#c5e7f8"),
-            QtGui.QColor("#456e8e" if light else "#a6cce4"),
-        )
+        colors = THEMES[self._appearance]
+        cores = (colors.text, colors.accent_hover, colors.muted)
+        glow = QtGui.QColor(colors.accent)
         for index, (path, core) in enumerate(zip(self._paths, cores)):
-            glow = QtGui.QColor(27, 177, 232, 24 if light else 32)
+            glow.setAlpha(24 if self._appearance == "Light" else 32)
             painter.strokePath(path, QtGui.QPen(glow, 8 if index == 0 else 5))
             glow.setAlpha(96 if index == 0 else 58)
             painter.strokePath(path, QtGui.QPen(glow, 2.2 if index == 0 else 1.4))
-            painter.fillPath(path, core)
+            painter.fillPath(path, QtGui.QColor(core))
 
     def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
         painter = QtGui.QPainter(self)
@@ -192,18 +186,36 @@ class StartupSplash(QtWidgets.QWidget):
         painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform)
         painter.scale(self.width() / CANVAS_WIDTH, self.height() / CANVAS_HEIGHT)
 
-        light = self._appearance == "Light"
+        colors = THEMES[self._appearance]
         background = QtGui.QLinearGradient(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT)
-        background.setColorAt(0, QtGui.QColor("#e9f5ff" if light else "#06101e"))
-        background.setColorAt(1, QtGui.QColor("#c8e5f9" if light else "#102944"))
-        panel = QtGui.QPainterPath()
-        panel.addRoundedRect(QtCore.QRectF(1, 1, CANVAS_WIDTH - 2, CANVAS_HEIGHT - 2), 22, 22)
-        painter.fillPath(panel, background)
-        painter.setPen(QtGui.QPen(QtGui.QColor("#75b6dc" if light else "#357395"), 1.4))
-        painter.drawPath(panel)
+        background.setColorAt(0, QtGui.QColor(colors.window))
+        background.setColorAt(1, QtGui.QColor(colors.panel))
+        if self._appearance == "Dark":
+            canvas = QtCore.QRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT)
+            panel = sapphire_outline(canvas)
+            painter.save()
+            painter.setClipPath(panel)
+            painter.fillRect(canvas, background)
+            self._sky.seconds = self.elapsed_ms / 1000
+            self._sky.draw(painter, canvas, 0.43)
+            self._frame.draw(painter, canvas)
+            painter.restore()
+        else:
+            panel = QtGui.QPainterPath()
+            panel.addRoundedRect(QtCore.QRectF(1, 1, CANVAS_WIDTH - 2, CANVAS_HEIGHT - 2), 22, 22)
+            painter.fillPath(panel, background)
+            painter.setPen(QtGui.QPen(QtGui.QColor(colors.border_strong), 1.4))
+            painter.drawPath(panel)
 
-        artwork_x = (CANVAS_WIDTH - self._artwork.width() / self._artwork.devicePixelRatioF()) / 2
-        painter.drawPixmap(QtCore.QPointF(artwork_x, 23), self._artwork)
+        artwork_size = self._artwork.deviceIndependentSize()
+        artwork_origin = QtCore.QPointF((CANVAS_WIDTH - artwork_size.width()) / 2, 23)
+        sweep_frame = self._sweep.currentPixmap()
+        if sweep_frame.isNull():
+            painter.drawPixmap(artwork_origin, self._artwork)
+        else:
+            painter.drawPixmap(
+                QtCore.QRectF(artwork_origin, artwork_size), sweep_frame, QtCore.QRectF(sweep_frame.rect()),
+            )
         self._paint_underglow(painter)
         self._paint_text(painter)
         painter.end()
@@ -213,12 +225,14 @@ class StartupSplash(QtWidgets.QWidget):
             self._clock.start()
             self._frame_timer.start()
             QtCore.QTimer.singleShot(0, self.firstFrameShown.emit)
+            QtCore.QTimer.singleShot(0, self._start_sweep)
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         if not self._finished:
             event.ignore()
             return
         self._frame_timer.stop()
+        self._sweep.stop()
         try:
             theme_manager().changed.disconnect(self.set_appearance)
         except (RuntimeError, TypeError):
@@ -302,10 +316,12 @@ def run_ui(main_module: object | None = None) -> None:
     if app is None:
         app = QtWidgets.QApplication(sys.argv)
     apply_qt_application_identity(app)
-    appearance = theme_manager().appearance
+    theme = theme_manager()
+    choose_launch_sky(theme.settings)
+    appearance = theme.appearance
     app.setQuitOnLastWindowClosed(False)
 
-    splash = StartupSplash(choose_startup_duration_ms(), appearance)
+    splash = StartupSplash(appearance)
     coordinator = _StartupCoordinator(app, splash, main_module)
     splash.show()
     exit_code = app.exec()

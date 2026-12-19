@@ -203,6 +203,30 @@ def _atomic_move(src: Path, dst: Path):
         except Exception:
             pass
 
+
+def move_file_without_overwrite(src: Path, dst: Path) -> None:
+    """Move a regular file while preserving any existing destination."""
+    if os.name == "nt":
+        try:
+            src.rename(dst)
+            return
+        except OSError as exc:
+            if exc.winerror != 17:  # ERROR_NOT_SAME_DEVICE
+                raise
+    else:
+        try:
+            os.link(src, dst)
+        except FileExistsError:
+            raise
+        except OSError:
+            pass
+        else:
+            src.unlink()
+            return
+
+    _atomic_copy_without_overwrite(src, dst)
+    src.unlink()
+
 # =========================
 # Core operations
 # =========================
@@ -213,6 +237,7 @@ def copy_into_archive_storage_strict(
     *,
     logfn: LogFn = None,
     target_name: str | None = None,
+    on_added: Callable[[Path], None] | None = None,
 ) -> Tuple[Optional[Path], Optional[str]]:
 
     src = Path(src)
@@ -227,11 +252,12 @@ def copy_into_archive_storage_strict(
 
     dst = archive_dir / (target_name if target_name is not None else canonical_filename(src.name))
 
-    if target_name is not None and dst.exists():
+    destination_existed = dst.exists()
+    if target_name is not None and destination_existed:
         _log(logfn, f"COLLISION: {src.name} -> {dst.name}")
         return dst, "collision"
 
-    if dst.exists() and not _same_file(src, dst):
+    if destination_existed and not _same_file(src, dst):
         if _is_identical(src, dst):
             _log(logfn, f"SKIP identical: {src.name}")
             return dst, None
@@ -240,12 +266,10 @@ def copy_into_archive_storage_strict(
         return dst, "collision"
 
     try:
-        if target_name is None:
+        if destination_existed:
             _atomic_copy(src, dst)
         else:
             _atomic_copy_without_overwrite(src, dst)
-        _log(logfn, f"COPY: {src.name} -> {dst.name}")
-        return dst, None
     except FileExistsError:
         if target_name is not None:
             return dst, "collision"
@@ -255,6 +279,10 @@ def copy_into_archive_storage_strict(
     except Exception as e:
         _log(logfn, f"ERR: copy failed {src} -> {dst}: {e}")
         return None, None
+    if on_added is not None and not destination_existed:
+        on_added(dst)
+    _log(logfn, f"COPY: {src.name} -> {dst.name}")
+    return dst, None
 
 
 def move_within_archive_storage_strict(
@@ -262,6 +290,7 @@ def move_within_archive_storage_strict(
     archive_dir: Path,
     *,
     logfn: LogFn = None,
+    on_moved: Callable[[Path, Path], None] | None = None,
 ) -> Tuple[Optional[Path], Optional[str]]:
 
     src = Path(src)
@@ -288,11 +317,13 @@ def move_within_archive_storage_strict(
 
     try:
         _atomic_move(src, dst)
-        _log(logfn, f"MOVE: {src.name} -> {dst.name}")
-        return dst, None
     except Exception as e:
         _log(logfn, f"ERR: move failed {src} -> {dst}: {e}")
         return None, None
+    if on_moved is not None:
+        on_moved(src, dst)
+    _log(logfn, f"MOVE: {src.name} -> {dst.name}")
+    return dst, None
 
 def copy_into_library_strict(
     src: Path,

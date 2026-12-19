@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import TYPE_CHECKING, Dict, List, Optional
 
 from PIL import Image
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -19,11 +19,16 @@ import Gen2 as eng
 from AppTheme import theme_color, theme_css, theme_manager
 from AppTitleBar import CustomTitleBar, TITLE_BAR_CSS
 
+if TYPE_CHECKING:
+    from IconPreview import IconPreview
+
 COLLAPSED_WIDTH = 44
 EXPANDED_WIDTH = 528
 PREVIEW_SIZE = 184
 THUMB_SIZE = 68
-GRID_COLUMNS = 3
+MAX_GRID_COLUMNS = 3
+MIN_TILE_WIDTH = 112
+EMPTY_ARCHIVE_MESSAGE = "Archive is empty.\nDrop files or folders here to import stored source images."
 
 
 def _repolish(widget: QtWidgets.QWidget) -> None:
@@ -91,30 +96,17 @@ class ArchiveEntrySnapshot:
     created_text: str | None = None
     modified_text: str | None = None
     thumb_image: QtGui.QImage | None = None
+    archive_added_ns: int = 0
 
 
-class ArchiveHandleLabel(QtWidgets.QLabel):
-    clicked = QtCore.Signal()
-
-    def __init__(self, text: str = "", parent=None):
-        super().__init__("", parent)
-        self.setAlignment(QtCore.Qt.AlignCenter)
+class ArchiveHandleButton(QtWidgets.QAbstractButton):
+    def __init__(self):
+        super().__init__()
+        self.setText("Archive")
+        self.setCheckable(True)
+        self.setFocusPolicy(QtCore.Qt.StrongFocus)
         self.setCursor(QtCore.Qt.PointingHandCursor)
-        self._word = self._normalize_word(text)
-        self._expanded = False
-
-    @staticmethod
-    def _normalize_word(text: str) -> str:
-        letters = "".join(ch for ch in str(text or "") if ch.isalpha())
-        return letters.upper() or "ARCHIVE"
-
-    def set_word(self, text: str) -> None:
-        self._word = self._normalize_word(text)
-        self.update()
-
-    def set_expanded(self, expanded: bool) -> None:
-        self._expanded = bool(expanded)
-        self.update()
+        self.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Expanding)
 
     def sizeHint(self):
         return QtCore.QSize(COLLAPSED_WIDTH, 168)
@@ -122,24 +114,39 @@ class ArchiveHandleLabel(QtWidgets.QLabel):
     def minimumSizeHint(self):
         return self.sizeHint()
 
-    def mousePressEvent(self, event):
-        if event.button() == QtCore.Qt.LeftButton:
-            self.clicked.emit()
-        super().mousePressEvent(event)
+    def keyPressEvent(self, event):
+        if event.key() in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter):
+            if not event.isAutoRepeat():
+                self.click()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self.update()
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self.update()
 
     def paintEvent(self, event):
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.Antialiasing)
         painter.setRenderHint(QtGui.QPainter.TextAntialiasing)
 
-        rail = QtCore.QRectF(3.5, 8.5, self.width() - 7, self.height() - 17)
-        gradient = QtGui.QLinearGradient(rail.topLeft(), rail.bottomRight())
-        gradient.setColorAt(0, theme_color("#192e48"))
-        gradient.setColorAt(0.6, theme_color("#12243d"))
-        gradient.setColorAt(1, theme_color("#0b172a"))
-        painter.setBrush(gradient)
-        painter.setPen(QtGui.QPen(QtGui.QColor(75, 164, 203, 110), 1))
-        painter.drawRoundedRect(rail, 11, 11)
+        painter.setBrush(QtCore.Qt.NoBrush)
+        if self.hasFocus():
+            rail = QtCore.QRectF(self.rect()).adjusted(3.5, 3.5, -3.5, -3.5)
+            painter.setPen(QtGui.QPen(theme_color("#36c9e8"), 2))
+            painter.drawRoundedRect(rail, 8, 8)
+
+        if self.isChecked():
+            divider = theme_color("#4b9bb1")
+            divider.setAlphaF(0.35)
+            painter.setPen(QtGui.QPen(divider, 1))
+            seam = self.width() - 0.5
+            painter.drawLine(QtCore.QPointF(seam, 12), QtCore.QPointF(seam, self.height() - 12))
 
         font = painter.font()
         font.setPointSize(9)
@@ -149,7 +156,7 @@ class ArchiveHandleLabel(QtWidgets.QLabel):
         word_center = self.height() / 2
         arrow_y = word_center
         arrow_x = self.width() - 12
-        direction = -1 if self._expanded else 1
+        direction = 1 if self.isChecked() else -1
         chevron = QtGui.QPainterPath(QtCore.QPointF(arrow_x - direction * 3, arrow_y - 5))
         chevron.lineTo(arrow_x + direction * 3, arrow_y)
         chevron.lineTo(arrow_x - direction * 3, arrow_y + 5)
@@ -167,7 +174,7 @@ class ArchiveHandleLabel(QtWidgets.QLabel):
         painter.drawText(
             QtCore.QRect(-72, -12, 144, 24),
             QtCore.Qt.AlignCenter,
-            self._word.title(),
+            self.text(),
         )
         painter.restore()
 
@@ -422,6 +429,7 @@ class ArchivePropertiesWindow(QtWidgets.QDialog):
 class ArchiveItem(QtWidgets.QFrame):
     clicked = QtCore.Signal(Path)
     openRequested = QtCore.Signal(Path)
+    iconPreviewRequested = QtCore.Signal(Path)
     showInFolderRequested = QtCore.Signal(Path)
     duplicateRequested = QtCore.Signal(Path)
     copyImageRequested = QtCore.Signal(Path)
@@ -434,6 +442,7 @@ class ArchiveItem(QtWidgets.QFrame):
         super().__init__(parent)
         self.path = Path(path)
         self._selected = False
+        self._keyboard_focused = False
 
         self.setCursor(QtCore.Qt.PointingHandCursor)
         self.setFocusPolicy(QtCore.Qt.NoFocus)
@@ -473,18 +482,19 @@ class ArchiveItem(QtWidgets.QFrame):
         if pixmap is not None:
             self.thumb.setPixmap(pixmap)
 
-    def set_selected(self, selected: bool) -> None:
-        if self._selected == selected:
+    def set_selected(self, selected: bool, *, keyboard_focused: bool = False) -> None:
+        if (self._selected, self._keyboard_focused) == (selected, keyboard_focused):
             return
         self._selected = selected
+        self._keyboard_focused = keyboard_focused
         self._apply_style()
 
     def _apply_style(self, *_args) -> None:
         if self._selected:
             self.setStyleSheet(theme_css(
                 "QFrame#ArchiveItem {"
-                "border: 1px solid #d8ad51;"
-                "border-radius: 8px;"
+                + ("border: 2px solid #36c9e8;" if self._keyboard_focused else "border: 1px solid #4b9bb1;")
+                + "border-radius: 8px;"
                 "background: qlineargradient(x1:0, y1:0, x2:1, y2:1,"
                 "stop:0 #1c314b, stop:1 #14233b);"
                 "}"
@@ -518,7 +528,10 @@ class ArchiveItem(QtWidgets.QFrame):
             return
         super().mouseDoubleClickEvent(event)
 
-    def contextMenuEvent(self, event):
+    def contextMenuEvent(self, event: QtGui.QContextMenuEvent) -> None:
+        self.show_context_menu(event.globalPos())
+
+    def show_context_menu(self, global_pos: QtCore.QPoint) -> None:
         path = self.path
         self.clicked.emit(path)
 
@@ -555,6 +568,7 @@ class ArchiveItem(QtWidgets.QFrame):
             }
         """))
         open_action = menu.addAction("Open Image")
+        preview_action = menu.addAction("Preview on Light and Dark…")
         show_in_folder_action = menu.addAction("Show in Folder")
         menu.addSeparator()
         copy_image_action = menu.addAction("Copy Image")
@@ -569,18 +583,21 @@ class ArchiveItem(QtWidgets.QFrame):
         delete_icon.fill(QtCore.Qt.transparent)
         painter = QtGui.QPainter(delete_icon)
         painter.setRenderHint(QtGui.QPainter.Antialiasing)
-        painter.setPen(QtGui.QPen(QtGui.QColor("#ff6b76"), 1.6))
+        painter.setPen(QtGui.QPen(theme_color("#ff6b76"), 1.6))
         painter.drawLine(3, 5, 13, 5)
         painter.drawLine(6, 3, 10, 3)
         painter.drawRoundedRect(QtCore.QRectF(5, 6, 6, 8), 1, 1)
         painter.end()
         delete_action.setIcon(QtGui.QIcon(delete_icon))
 
-        chosen = menu.exec(event.globalPos())
+        chosen = menu.exec(global_pos)
         if chosen is None:
             return
         if chosen == open_action:
             self.openRequested.emit(path)
+            return
+        if chosen == preview_action:
+            self.iconPreviewRequested.emit(path)
             return
         if chosen == show_in_folder_action:
             self.showInFolderRequested.emit(path)
@@ -617,6 +634,7 @@ class ArchiveSidebar(QtWidgets.QFrame):
     filesDropped = QtCore.Signal(list)
     itemSelected = QtCore.Signal(Path)
     openImageRequested = QtCore.Signal(Path)
+    iconPreviewRequested = QtCore.Signal(Path)
     showInFolderRequested = QtCore.Signal(Path)
     duplicateRequested = QtCore.Signal(Path)
     copyImageRequested = QtCore.Signal(Path)
@@ -634,26 +652,48 @@ class ArchiveSidebar(QtWidgets.QFrame):
         self._entries: Dict[str, ArchiveEntrySnapshot] = {}
         self._items: Dict[str, ArchiveItem] = {}
         self._item_order: List[str] = []
+        self._visible_item_order: List[str] = []
+        self._grid_columns = MAX_GRID_COLUMNS
         self._selected_key: Optional[str] = None
         self._properties_window: ArchivePropertiesWindow | None = None
+        self._icon_preview: IconPreview | None = None
+        self._icon_preview_path: Path | None = None
 
         self.setMaximumWidth(COLLAPSED_WIDTH)
         self.setMinimumWidth(COLLAPSED_WIDTH)
         self.setAcceptDrops(True)
-        self.setFocusPolicy(QtCore.Qt.StrongFocus)
         self.setFrameShape(QtWidgets.QFrame.NoFrame)
 
         self._build_ui()
-        self._width_anim = QtCore.QParallelAnimationGroup(self)
-        self._max_width_anim = QtCore.QPropertyAnimation(self, b"maximumWidth")
-        self._min_width_anim = QtCore.QPropertyAnimation(self, b"minimumWidth")
-        for anim in (self._max_width_anim, self._min_width_anim):
-            anim.setDuration(180)
-            self._width_anim.addAnimation(anim)
+        self._width_anim = QtCore.QPropertyAnimation(self, b"maximumWidth", self)
+        self._width_anim.setDuration(180)
         self._width_anim.finished.connect(self._sync_content_visibility)
         self._apply_surface_style()
         theme_manager().changed.connect(self._theme_changed)
         self._update_preview()
+
+    def sizeHint(self) -> QtCore.QSize:
+        return QtCore.QSize(self.maximumWidth(), super().sizeHint().height())
+
+    def minimumSizeHint(self) -> QtCore.QSize:
+        return QtCore.QSize(COLLAPSED_WIDTH, super().minimumSizeHint().height())
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        super().paintEvent(event)
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        surface = QtCore.QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        gradient = QtGui.QLinearGradient(surface.topLeft(), surface.bottomRight())
+        colors = theme_manager().colors
+        for position, shade in ((0, colors.panel), (1, colors.field)):
+            tint = QtGui.QColor(shade)
+            tint.setAlphaF(0.88 if self._open else 0.70)
+            gradient.setColorAt(position, tint)
+        border = QtGui.QColor(colors.accent if self._drop_active else colors.border_strong)
+        border.setAlphaF(0.75 if self._drop_active else 0.45)
+        painter.setBrush(gradient)
+        painter.setPen(QtGui.QPen(border, 1))
+        painter.drawRoundedRect(surface, 10, 10)
 
     def _theme_changed(self, *_args) -> None:
         self._apply_surface_style()
@@ -664,10 +704,16 @@ class ArchiveSidebar(QtWidgets.QFrame):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
+        self.handle = ArchiveHandleButton()
+        self.handle.setFixedWidth(COLLAPSED_WIDTH)
+        self.handle.setToolTip("Open Archive")
+        self.handle.clicked.connect(self.toggle)
+        root.addWidget(self.handle)
+
         self.panel_host = QtWidgets.QWidget()
         self.panel_host.setVisible(False)
         host_layout = QtWidgets.QVBoxLayout(self.panel_host)
-        host_layout.setContentsMargins(4, 8, 8, 8)
+        host_layout.setContentsMargins(0, 0, 0, 0)
 
         self.panel = QtWidgets.QFrame()
         self.panel.setObjectName("ArchivePanel")
@@ -676,17 +722,26 @@ class ArchiveSidebar(QtWidgets.QFrame):
         panel_layout.setContentsMargins(12, 14, 12, 12)
         panel_layout.setSpacing(12)
 
-        header_row = QtWidgets.QHBoxLayout()
-        header_row.setContentsMargins(0, 0, 0, 0)
-        header_row.setSpacing(8)
-        panel_layout.addLayout(header_row)
+        self.header = QtWidgets.QWidget()
+        self.header_layout = QtWidgets.QGridLayout(self.header)
+        self.header_layout.setContentsMargins(0, 0, 0, 0)
+        self.header_layout.setHorizontalSpacing(8)
+        self.header_layout.setVerticalSpacing(6)
+        self.header_layout.setColumnStretch(1, 1)
+        panel_layout.addWidget(self.header)
+
         self.title = QtWidgets.QLabel("Archive")
         self.title.setObjectName("ArchiveTitle")
-        header_row.addWidget(self.title, 1, QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter)
-
+        self.header_layout.addWidget(self.title, 0, 0)
+        self.search_edit = QtWidgets.QLineEdit()
+        self.search_edit.setPlaceholderText("Search filenames")
+        self.search_edit.setAccessibleName("Search archive filenames")
+        self.search_edit.setClearButtonEnabled(True)
         self.count_label = QtWidgets.QLabel("0 items")
         self.count_label.setObjectName("ArchiveCount")
-        header_row.addWidget(self.count_label, 0, QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+        self._compact_header: bool | None = None
+        self._fit_header()
+        self.header.installEventFilter(self)
 
         header_rule = QtWidgets.QFrame()
         header_rule.setObjectName("ArchiveHeaderRule")
@@ -697,8 +752,12 @@ class ArchiveSidebar(QtWidgets.QFrame):
         self.preview_frame.setObjectName("ArchivePreview")
         self.preview_frame.setFixedHeight(54)
         self.preview_frame.doubleClicked.connect(self._open_preview_image)
-        preview_layout = QtWidgets.QHBoxLayout(self.preview_frame)
-        preview_layout.setContentsMargins(9, 9, 9, 9)
+        self._preview_stack = QtWidgets.QStackedLayout(self.preview_frame)
+        self._preview_stack.setContentsMargins(9, 9, 9, 9)
+        self._image_preview = QtWidgets.QWidget()
+        self._preview_stack.addWidget(self._image_preview)
+        preview_layout = QtWidgets.QHBoxLayout(self._image_preview)
+        preview_layout.setContentsMargins(0, 0, 0, 0)
         preview_layout.setSpacing(12)
 
         self.preview_label = ArchivePreviewLabel()
@@ -758,6 +817,9 @@ class ArchiveSidebar(QtWidgets.QFrame):
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self.scroll.setFocusPolicy(QtCore.Qt.StrongFocus)
+        self.scroll.setAccessibleName("Archive images")
+        self.scroll.installEventFilter(self)
         self.scroll.viewport().setStyleSheet("background: transparent;")
         panel_layout.addWidget(self.scroll, 1)
 
@@ -767,35 +829,41 @@ class ArchiveSidebar(QtWidgets.QFrame):
         self.grid.setSpacing(8)
         self.grid.setContentsMargins(0, 0, 0, 0)
         self.grid.setAlignment(QtCore.Qt.AlignTop)
-        for column in range(GRID_COLUMNS):
-            self.grid.setColumnStretch(column, 1)
         self.scroll.setWidget(self.container)
         self.scroll.viewport().installEventFilter(self)
 
-        self.empty_state = QtWidgets.QLabel("Archive is empty.\nDrop files or folders here to import stored source images.")
+        self.empty_state = QtWidgets.QLabel(EMPTY_ARCHIVE_MESSAGE)
         self.empty_state.setObjectName("ArchiveEmptyState")
         self.empty_state.setAlignment(QtCore.Qt.AlignCenter)
         self.empty_state.setWordWrap(True)
-        self.grid.addWidget(self.empty_state, 0, 0, 1, GRID_COLUMNS)
+        self.grid.addWidget(self.empty_state, 0, 0, 1, MAX_GRID_COLUMNS)
 
-        self.handle = ArchiveHandleLabel("Archive")
-        self.handle.setFixedWidth(COLLAPSED_WIDTH)
-        self.handle.setToolTip("Open Archive")
-        self.handle.clicked.connect(self.toggle)
-
-        root.addWidget(self.handle)
         root.addWidget(self.panel_host, 1)
+        self.search_edit.textChanged.connect(self._on_search_changed)
+
+    def _fit_header(self) -> None:
+        placeholder_width = self.search_edit.fontMetrics().horizontalAdvance(self.search_edit.placeholderText())
+        controls = self.title.sizeHint().width() + self.count_label.sizeHint().width()
+        spacing = 2 * self.header_layout.horizontalSpacing()
+        compact = self.header.width() < controls + placeholder_width + spacing + 40
+        if compact == self._compact_header:
+            return
+        self._compact_header = compact
+        alignment = QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter
+        if compact:
+            self.header_layout.addWidget(self.count_label, 0, 1, 1, 2, alignment)
+            self.header_layout.addWidget(self.search_edit, 1, 0, 1, 3)
+        else:
+            self.header_layout.addWidget(self.search_edit, 0, 1)
+            self.header_layout.addWidget(self.count_label, 0, 2, alignment)
 
     def _apply_surface_style(self) -> None:
-        border = "rgba(54,201,232,0.75)" if self._drop_active else "rgba(75,164,203,0.28)"
         preview_border = "rgba(54,201,232,0.75)" if self._drop_active else "rgba(95,160,192,0.32)"
         self.panel.setStyleSheet(theme_css(
             f"""
             QFrame#ArchivePanel {{
-                border-radius: 10px;
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-                    stop:0 #141e35, stop:0.42 #0f1930, stop:1 #0b1427);
-                border: 1px solid {border};
+                background: transparent;
+                border: 0;
             }}
             QFrame#ArchivePreview {{
                 border-radius: 8px;
@@ -829,6 +897,7 @@ class ArchiveSidebar(QtWidgets.QFrame):
                 font-size: 11px;
             }}
             QLabel#ArchivePreviewHint {{
+                padding-left: 12px;
                 color: #99a9bf;
                 font-size: 12px;
             }}
@@ -850,7 +919,11 @@ class ArchiveSidebar(QtWidgets.QFrame):
             }}
             QScrollArea#ArchiveGridScroll {{
                 background: transparent;
-                border: 0;
+                border: 1px solid transparent;
+                border-radius: 4px;
+            }}
+            QScrollArea#ArchiveGridScroll:focus {{
+                border-color: #36c9e8;
             }}
             QWidget#ArchiveGridContainer {{
                 background: transparent;
@@ -869,12 +942,16 @@ class ArchiveSidebar(QtWidgets.QFrame):
                 border-radius: 3px;
                 min-height: 24px;
             }}
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
+                background: transparent;
+            }}
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
                 height: 0;
             }}
             """
         ))
         _repolish(self.panel)
+        self.update()
 
     def _set_drop_active(self, active: bool) -> None:
         if self._drop_active == active:
@@ -893,6 +970,11 @@ class ArchiveSidebar(QtWidgets.QFrame):
 
     def collapse(self) -> None:
         self._open = False
+        if self._icon_preview_path is not None:
+            self._restore_image_preview()
+        focused = QtWidgets.QApplication.focusWidget()
+        if focused is not None and self.panel_host.isAncestorOf(focused):
+            self.handle.setFocus()
         self._update_handle()
         self._animate_width(COLLAPSED_WIDTH)
 
@@ -901,23 +983,17 @@ class ArchiveSidebar(QtWidgets.QFrame):
 
     def _sync_content_visibility(self) -> None:
         self.panel_host.setVisible(self._open)
-        target = EXPANDED_WIDTH if self._open else COLLAPSED_WIDTH
-        self.setMinimumWidth(target)
-        self.setMaximumWidth(target)
         if self._open:
-            self._update_item_widths()
+            self._fit_grid_to_viewport()
 
     def _update_handle(self) -> None:
-        self.handle.set_expanded(self._open)
+        self.handle.setChecked(self._open)
         self.handle.setToolTip("Close Archive" if self._open else "Open Archive")
 
     def _animate_width(self, target: int) -> None:
-        current = max(self.width(), self.minimumWidth())
         self._width_anim.stop()
-        self._min_width_anim.setStartValue(current)
-        self._min_width_anim.setEndValue(target)
-        self._max_width_anim.setStartValue(current)
-        self._max_width_anim.setEndValue(target)
+        self._width_anim.setStartValue(self.width())
+        self._width_anim.setEndValue(target)
         self._width_anim.start()
 
     def apply_snapshot(
@@ -948,47 +1024,41 @@ class ArchiveSidebar(QtWidgets.QFrame):
         for entry in entries:
             existing = self._entries.get(entry.key)
             if existing is not None and not entry.changed:
+                existing.archive_added_ns = entry.archive_added_ns
                 entry = existing
             else:
                 self._entries[entry.key] = entry
 
             widget = self._items.get(entry.key)
             if widget is None:
-                widget = ArchiveItem(entry.path, self._pixmap_for_entry(entry))
+                widget = ArchiveItem(entry.path, self._pixmap_for_entry(entry), self.container)
                 self._connect_item(widget)
                 self._items[entry.key] = widget
             else:
                 pixmap = self._pixmap_for_entry(entry) if entry.changed else None
                 widget.update_content(entry.path, pixmap=pixmap)
 
-        self._item_order = wanted_keys
-        for index, key in enumerate(self._item_order):
-            row = index // GRID_COLUMNS
-            col = index % GRID_COLUMNS
-            self.grid.addWidget(self._items[key], row, col)
-        self._update_item_widths()
-
-        if not self._items:
-            self.grid.addWidget(self.empty_state, 0, 0, 1, GRID_COLUMNS)
-            self.empty_state.show()
-        else:
-            self.empty_state.hide()
-
-        if old_selected in self._items:
-            self._set_selected_key(old_selected, emit_signal=False, preserve_scroll=True)
-        else:
-            self._set_selected_key(None, emit_signal=False, preserve_scroll=True)
-
-        self._update_count_label()
+        self._sort_items()
+        self._reflow_items()
+        self._set_selected_key(old_selected, emit_signal=False, preserve_scroll=True)
         QtCore.QTimer.singleShot(0, lambda: self.scroll.verticalScrollBar().setValue(previous_scroll))
 
-    def _update_count_label(self) -> None:
-        count = len(self._items)
-        self.count_label.setText(f"{count} item" + ("" if count == 1 else "s"))
+    def _sort_items(self) -> None:
+        newest_first = sorted(
+            self._entries.values(), key=lambda entry: (-entry.archive_added_ns, entry.key.casefold())
+        )
+        self._item_order = [entry.key for entry in newest_first]
+
+    def _on_search_changed(self) -> None:
+        self._reflow_items()
+        if self._selected_key is not None and self._selected_key not in self._visible_item_order:
+            self._set_selected_key(None, emit_signal=False)
+        self.scroll.verticalScrollBar().setValue(0)
 
     def _connect_item(self, item: ArchiveItem) -> None:
         item.clicked.connect(self._on_item_clicked)
         item.openRequested.connect(self.openImageRequested)
+        item.iconPreviewRequested.connect(self.iconPreviewRequested)
         item.showInFolderRequested.connect(self.showInFolderRequested)
         item.duplicateRequested.connect(self.duplicateRequested)
         item.copyImageRequested.connect(self.copyImageRequested)
@@ -998,8 +1068,8 @@ class ArchiveSidebar(QtWidgets.QFrame):
         item.deleteRequested.connect(self.deleteRequested)
 
     def _on_item_clicked(self, path: Path) -> None:
+        self.scroll.setFocus(QtCore.Qt.MouseFocusReason)
         self.set_current_path(path, emit_signal=True)
-        self.setFocus(QtCore.Qt.MouseFocusReason)
 
     def set_current_path(self, path: Path | None, *, emit_signal: bool = False) -> None:
         if path is None:
@@ -1019,11 +1089,11 @@ class ArchiveSidebar(QtWidgets.QFrame):
         if self._selected_key and self._selected_key in self._items:
             self._items[self._selected_key].set_selected(False)
 
-        self._selected_key = key if key in self._items else None
+        self._selected_key = key if key in self._visible_item_order else None
 
         if self._selected_key and self._selected_key in self._items:
             item = self._items[self._selected_key]
-            item.set_selected(True)
+            item.set_selected(True, keyboard_focused=self.scroll.hasFocus())
             if not preserve_scroll:
                 self.scroll.ensureWidgetVisible(item)
             if emit_signal:
@@ -1065,11 +1135,11 @@ class ArchiveSidebar(QtWidgets.QFrame):
         item = self._items.pop(old_key)
         item.update_content(Path(new_path))
         self._items[new_key] = item
-        self._item_order = [new_key if key == old_key else key for key in self._item_order]
         if self._selected_key == old_key:
             self._selected_key = new_key
+        self._sort_items()
         self._reflow_items()
-        self._update_preview()
+        self._set_selected_key(self._selected_key, emit_signal=False, preserve_scroll=True)
 
     def remove_item_path(self, path: Path) -> None:
         key = str(Path(path).resolve())
@@ -1082,41 +1152,65 @@ class ArchiveSidebar(QtWidgets.QFrame):
         if self._selected_key == key:
             self._selected_key = None
         self._reflow_items()
-        self._update_count_label()
         self._update_preview()
 
     def _reflow_items(self) -> None:
-        for index, key in enumerate(self._item_order):
-            if key not in self._items:
+        query = self.search_edit.text().strip().casefold()
+        visible_keys: List[str] = []
+        for key in self._item_order:
+            item = self._items.get(key)
+            if item is None:
                 continue
-            row = index // GRID_COLUMNS
-            col = index % GRID_COLUMNS
-            self.grid.addWidget(self._items[key], row, col)
-        if not self._item_order:
-            self.grid.addWidget(self.empty_state, 0, 0, 1, GRID_COLUMNS)
-            self.empty_state.show()
-        else:
-            self.empty_state.hide()
+            matches = not query or query in item.path.name.casefold()
+            if matches:
+                row, column = divmod(len(visible_keys), self._grid_columns)
+                self.grid.addWidget(item, row, column)
+                visible_keys.append(key)
+            else:
+                self.grid.removeWidget(item)
+            item.setVisible(matches)
+        self._visible_item_order = visible_keys
+
+        count = len(self._items)
+        total = f"{count} item" + ("" if count == 1 else "s")
+        self.count_label.setText(f"{len(visible_keys)} of {total}" if query else total)
+        self._fit_header()
+        self.empty_state.setText("No matching images." if count else EMPTY_ARCHIVE_MESSAGE)
+        self.empty_state.setVisible(not visible_keys)
         self._update_item_widths()
 
+    def _fit_grid_to_viewport(self) -> None:
+        spacing = max(self.grid.horizontalSpacing(), 0)
+        # Allow room for the scrollbar even before it appears so column count stays stable.
+        width = self.scroll.maximumViewportSize().width() - self.scroll.verticalScrollBar().sizeHint().width()
+        columns = min(MAX_GRID_COLUMNS, max(1, (width + spacing) // (MIN_TILE_WIDTH + spacing)))
+        if columns != self._grid_columns:
+            self._grid_columns = columns
+            self.grid.addWidget(self.empty_state, 0, 0, 1, columns)
+            self._reflow_items()
+        else:
+            self._update_item_widths()
+
     def _update_item_widths(self) -> None:
-        viewport_width = self.scroll.viewport().width()
-        if viewport_width <= 0:
+        width = self.scroll.viewport().width()
+        if width <= 0:
             return
         spacing = max(self.grid.horizontalSpacing(), 0)
-        total_spacing = spacing * (GRID_COLUMNS - 1)
-        item_width = max(112, (viewport_width - total_spacing) // GRID_COLUMNS)
-        for column in range(GRID_COLUMNS):
-            self.grid.setColumnMinimumWidth(column, item_width)
-        for item in self._items.values():
-            item.setFixedWidth(item_width)
+        total_spacing = spacing * (self._grid_columns - 1)
+        item_width = max(1, (width - total_spacing) // self._grid_columns)
+        for column in range(MAX_GRID_COLUMNS):
+            active = column < self._grid_columns
+            self.grid.setColumnMinimumWidth(column, item_width if active else 0)
+            self.grid.setColumnStretch(column, int(active))
+        for key in self._visible_item_order:
+            self._items[key].setFixedWidth(item_width)
 
     def _placeholder_thumb(self) -> QtGui.QPixmap:
         pixmap = QtGui.QPixmap(THUMB_SIZE, THUMB_SIZE)
         pixmap.fill(QtCore.Qt.transparent)
         painter = QtGui.QPainter(pixmap)
         painter.setRenderHint(QtGui.QPainter.Antialiasing)
-        painter.setPen(QtGui.QPen(QtGui.QColor(180, 180, 180, 180)))
+        painter.setPen(QtGui.QPen(theme_color("#8493a8")))
         painter.drawRoundedRect(4, 4, THUMB_SIZE - 8, THUMB_SIZE - 8, 6, 6)
         painter.drawText(pixmap.rect(), QtCore.Qt.AlignCenter, "?")
         painter.end()
@@ -1170,11 +1264,41 @@ class ArchiveSidebar(QtWidgets.QFrame):
         entry.icon_path_text = self._icon_path_for_image(entry.path)
         entry.icon_sizes_text = _icon_sizes_text(entry.icon_path_text)
 
+    def show_icon_preview(self, path: Path, padding_mode: str, export_max_size: int) -> None:
+        if not self._open or path != self.current_path():
+            return
+        if self._icon_preview is None:
+            from IconPreview import IconPreview
+
+            self._icon_preview = IconPreview(self.preview_frame)
+            self._icon_preview.backRequested.connect(self._restore_image_preview)
+            self._preview_stack.addWidget(self._icon_preview)
+
+        self._icon_preview_path = path
+        self._icon_preview.set_source(path, padding_mode, export_max_size)
+        self._preview_stack.setCurrentWidget(self._icon_preview)
+        self.preview_frame.setFixedHeight(max(PREVIEW_SIZE + 18, self.preview_frame.minimumSizeHint().height()))
+        self.preview_frame.setCursor(QtCore.Qt.ArrowCursor)
+        self.preview_frame.setToolTip("")
+
+    def _restore_image_preview(self) -> None:
+        self._icon_preview_path = None
+        self._update_preview()
+
     def _update_preview(self) -> None:
         # The preview and archive cards open the full-resolution source image.
         current = self.current_path()
         entry = self.current_entry()
         self.btn_properties.setEnabled(entry is not None)
+        if entry is not None:
+            self._refresh_icon_details(entry)
+        if self._icon_preview is not None and self._preview_stack.currentWidget() is self._icon_preview:
+            if current is not None and current == self._icon_preview_path:
+                self._sync_properties_window()
+                return
+            self._icon_preview_path = None
+            self._icon_preview.set_source(None)
+            self._preview_stack.setCurrentWidget(self._image_preview)
         if current is None:
             self.preview_label.setPixmap(QtGui.QPixmap())
             self.preview_label.setCursor(QtCore.Qt.ArrowCursor)
@@ -1191,8 +1315,6 @@ class ArchiveSidebar(QtWidgets.QFrame):
         self.preview_hint.hide()
         self.preview_label.show()
         self.selection_details.show()
-        if entry is not None:
-            self._refresh_icon_details(entry)
         self.preview_frame.setFixedHeight(PREVIEW_SIZE + 18)
         preview = self._scaled_preview(current)
         if preview is None:
@@ -1223,7 +1345,7 @@ class ArchiveSidebar(QtWidgets.QFrame):
 
     def _open_preview_image(self) -> None:
         current = self.current_path()
-        if current is not None:
+        if current is not None and self._icon_preview_path is None:
             self.openImageRequested.emit(current)
 
     def _icon_path_for_image(self, path: Path) -> str:
@@ -1239,45 +1361,45 @@ class ArchiveSidebar(QtWidgets.QFrame):
         except ValueError:
             return "Unavailable"
 
-    def keyPressEvent(self, event):
+    def contextMenuEvent(self, event: QtGui.QContextMenuEvent) -> None:
+        if self._open and event.reason() == QtGui.QContextMenuEvent.Reason.Keyboard:
+            item = self._items.get(self._selected_key or "")
+            if item is not None:
+                item.show_context_menu(item.mapToGlobal(item.rect().center()))
+                event.accept()
+                return
+        super().contextMenuEvent(event)
+
+    def _handle_grid_key(self, key: int) -> bool:
         current = self.current_path()
-        if current is not None:
-            if event.key() == QtCore.Qt.Key_F2:
-                self.renameRequested.emit(current)
-                event.accept()
-                return
-            if event.key() == QtCore.Qt.Key_Delete:
-                if _confirm_delete_image(self, current):
-                    self.deleteRequested.emit(current)
-                event.accept()
-                return
-            if event.key() == QtCore.Qt.Key_Up:
-                self._move_selection(-GRID_COLUMNS)
-                event.accept()
-                return
-            if event.key() == QtCore.Qt.Key_Down:
-                self._move_selection(GRID_COLUMNS)
-                event.accept()
-                return
-            if event.key() == QtCore.Qt.Key_Left:
-                self._move_selection(-1)
-                event.accept()
-                return
-            if event.key() == QtCore.Qt.Key_Right:
-                self._move_selection(1)
-                event.accept()
-                return
-        super().keyPressEvent(event)
+        if key == QtCore.Qt.Key_F2 and current is not None:
+            self.renameRequested.emit(current)
+            return True
+        if key == QtCore.Qt.Key_Delete and current is not None:
+            if _confirm_delete_image(self, current):
+                self.deleteRequested.emit(current)
+            return True
+        delta = {
+            QtCore.Qt.Key_Up: -self._grid_columns,
+            QtCore.Qt.Key_Down: self._grid_columns,
+            QtCore.Qt.Key_Left: -1,
+            QtCore.Qt.Key_Right: 1,
+        }.get(key)
+        if delta is None or not self._visible_item_order:
+            return False
+        self._move_selection(delta)
+        return True
 
     def _move_selection(self, delta: int) -> None:
-        if not self._item_order:
+        visible_keys = self._visible_item_order
+        if not visible_keys:
             return
-        if self._selected_key not in self._items:
-            self._set_selected_key(self._item_order[0])
+        if self._selected_key not in visible_keys:
+            self._set_selected_key(visible_keys[0])
             return
-        index = self._item_order.index(self._selected_key)
-        index = max(0, min(len(self._item_order) - 1, index + delta))
-        self._set_selected_key(self._item_order[index])
+        index = visible_keys.index(self._selected_key)
+        index = max(0, min(len(visible_keys) - 1, index + delta))
+        self._set_selected_key(visible_keys[index])
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():
@@ -1301,6 +1423,16 @@ class ArchiveSidebar(QtWidgets.QFrame):
             super().dropEvent(event)
 
     def eventFilter(self, watched, event):
-        if watched is self.scroll.viewport() and event.type() == QtCore.QEvent.Resize:
-            self._update_item_widths()
+        event_type = event.type()
+        if watched is self.header and event_type == QtCore.QEvent.Resize:
+            self._fit_header()
+        if watched is self.scroll:
+            if event_type == QtCore.QEvent.KeyPress and self._handle_grid_key(event.key()):
+                return True
+            if event_type in (QtCore.QEvent.FocusIn, QtCore.QEvent.FocusOut):
+                item = self._items.get(self._selected_key or "")
+                if item is not None:
+                    item.set_selected(True, keyboard_focused=event_type == QtCore.QEvent.FocusIn)
+        if watched is self.scroll.viewport() and event_type == QtCore.QEvent.Resize:
+            self._fit_grid_to_viewport()
         return super().eventFilter(watched, event)

@@ -1,4 +1,4 @@
-"""Names and app-data provenance for images saved from the generator."""
+"""Archive image metadata and descriptive names for generator saves."""
 
 from __future__ import annotations
 
@@ -7,7 +7,9 @@ import json
 import os
 import re
 import tempfile
+import time
 import unicodedata
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,12 +20,15 @@ from GenName import MAX_NAME_LEN
 
 _GENERIC_TITLES = {
     "image", "img", "photo", "generatedimage", "generatedoriginal", "untitled", "unnamed", "download",
-    "imagegeneration", "generatedart", "original", "output", "result",
+    "imagegeneration", "generatedart", "original", "output", "result", "imagecreated",
+    "aigeneratedimage", "createdimage", "imagegenerated",
 }
 _LEADING_WORDS = {
     "a", "an", "the", "please", "create", "generate", "make", "draw", "design",
     "render", "produce", "show", "me", "of", "for", "image", "icon", "picture",
-    "illustration", "highly", "detailed",
+    "illustration", "highly", "detailed", "photo", "photograph", "photorealistic",
+    "realistic", "hyperrealistic", "stylized", "3d", "digital", "ultra", "artwork",
+    "portrait", "painting", "drawing", "logo", "can", "could", "you", "depicting", "another",
 }
 _SKIP_WORDS = {
     "a", "an", "the", "of", "to", "about", "for", "in", "on", "at", "and",
@@ -32,6 +37,23 @@ _SKIP_WORDS = {
     "resolution", "style", "please",
 }
 _CLAUSE_BREAKS = {"with", "against", "featuring", "showing", "using", "including"}
+_SUBJECT_INTRO = re.compile(
+    r"\b(?:image|icon|picture|photo(?:graph)?|illustration|render(?:ing)?|portrait|painting|"
+    r"drawing|artwork|logo|design)\s+(?:of|depicting|showing|featuring)\s+", re.IGNORECASE
+)
+_SUBJECT_END = re.compile(
+    r"[,;.!?\n]|\s+(?:on|against|in)\s+(?:(?:a|the)\s+)?"
+    r"(?:\w+[\s-]+){0,4}(?:background|canvas|style)\b", re.IGNORECASE
+)
+_MATERIAL = re.compile(
+    r"\s+(?:made|carved|crafted|sculpted)\s+(?:entirely\s+)?(?:of|from|out of)\s+"
+    r"([\w -]+?)(?=\s+(?:with|on|in|against|featuring|showing|using|including)\b|$)",
+    re.IGNORECASE,
+)
+_REVISION = re.compile(
+    r"^(?:(?:please|can you|could you)\s+)?(?:(?:make|change|render|draw|try|edit)\s+)?"
+    r"(?:it|this|that|again|the same|one more|another(?: one)?$)\b", re.IGNORECASE
+)
 _STORE_NAME = "Generated Image Metadata"
 
 
@@ -69,7 +91,8 @@ def descriptive_title(title: str, provider: str = "") -> str:
     compact = "".join(words).casefold()
     provider_key = "".join(_words(provider)).casefold()
     provider_words = {word.casefold() for word in _words(provider)}
-    if (compact in _GENERIC_TITLES or compact in {provider_key, f"{provider_key}image"} or
+    if (compact.rstrip("0123456789") in _GENERIC_TITLES or compact in {provider_key, f"{provider_key}image"} or
+            compact.startswith("chatgptimage") or
             (len(words) == 1 and words[0].casefold() in provider_words) or
             (provider_words and all(word.casefold() in provider_words | {
                 "generated", "image", "img", "photo", "output", "result", "original", "download"
@@ -92,29 +115,44 @@ def descriptive_title(title: str, provider: str = "") -> str:
 
 
 def prompt_stem(prompt: str) -> str:
-    words = _words(str(prompt or "").replace(",", " ").replace(";", " "))
+    text = re.sub(r"^\s*@?Sage of Iconer\s*", "", str(prompt or ""), flags=re.IGNORECASE)
+    # Separate the subject from the requested medium and rendering instructions.
+    subject = _SUBJECT_INTRO.split(text, maxsplit=1)[-1]
+    subject = _SUBJECT_END.split(subject, maxsplit=1)[0]
+    material = _MATERIAL.search(subject)
+    words = _words(subject[:material.start()] if material else subject)
     while words and words[0].casefold() in _LEADING_WORDS:
         words.pop(0)
     chosen: list[str] = []
     for word in words:
         lower = word.casefold()
-        if lower in _CLAUSE_BREAKS and len(chosen) >= 2:
+        if lower in _CLAUSE_BREAKS and chosen:
             break
         if lower in _SKIP_WORDS:
             continue
         chosen.append(word)
         if len(chosen) == 6:
             break
+    if material and chosen:
+        existing = {part.casefold() for part in chosen}
+        modifiers = [word for word in _words(material.group(1)) if word.casefold() not in _SKIP_WORDS]
+        if len(modifiers) <= 3:
+            chosen[:0] = [word for word in modifiers
+                          if word.casefold() not in existing and word.casefold() + "en" not in existing]
     return _stem(chosen)
 
 
 def image_stem(provider: str, title: str = "", prompt: str = "") -> tuple[str, bool]:
     titled = descriptive_title(title, provider)
-    if titled:
-        return titled, False
     prompted = prompt_stem(prompt)
-    if prompted:
-        return prompted, False
+    if provider.casefold() == "chatgpt":
+        # ChatGPT often supplies an opaque filename or repeats the request as alt text.
+        if prompted and not _REVISION.match(prompt.strip()):
+            return prompted.replace("_", " "), False
+        if titled:
+            return (prompt_stem(title) or titled).replace("_", " "), False
+    elif titled or prompted:
+        return titled or prompted, False
     source = "_".join(_words(provider)) or "Provider"
     return f"{source}_Image_001", True
 
@@ -140,7 +178,9 @@ def _record_path(image_path: Path) -> Path:
 
 
 def _write_record(image_path: Path, record: dict[str, object]) -> None:
-    target = _record_path(image_path)
+    path = Path(image_path).resolve()
+    target = _record_path(path)
+    record = {"version": 1, **record, "image_path": str(path), "filename": path.name}
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix=".image-", suffix=".tmp", dir=target.parent)
     try:
@@ -157,9 +197,7 @@ def _write_record(image_path: Path, record: dict[str, object]) -> None:
 def save_record(image_path: Path, origin: ImageOrigin) -> None:
     path = Path(image_path).resolve()
     _write_record(path, {
-        "version": 1,
-        "image_path": str(path),
-        "filename": path.name,
+        "archive_added_ns": archive_added_ns(path),
         "provider": origin.provider,
         "prompt": origin.prompt,
         "title": origin.title,
@@ -176,19 +214,48 @@ def load_record(image_path: Path) -> dict[str, object] | None:
     return record if isinstance(record, dict) else None
 
 
+def _added_ns(record: dict[str, object], file_stat: os.stat_result) -> int:
+    saved = record.get("archive_added_ns")
+    if isinstance(saved, int) and saved > 0:
+        return saved
+    birth_ns = getattr(file_stat, "st_birthtime_ns", None)
+    if birth_ns is not None and birth_ns > 0:
+        return birth_ns
+    birth = getattr(file_stat, "st_birthtime", None)
+    return int(birth * 1_000_000_000) if birth and birth > 0 else file_stat.st_ctime_ns
+
+
+def archive_added_ns(image_path: Path, file_stat: os.stat_result | None = None) -> int:
+    """Read the import time, using the archived file's creation time for older entries."""
+    try:
+        record = load_record(image_path) or {}
+    except (OSError, ValueError):
+        record = {}
+    return _added_ns(record, file_stat if file_stat is not None else Path(image_path).stat())
+
+
+def record_archive_addition(image_path: Path) -> None:
+    """Record a new entry after its image file is published in the Archive."""
+    try:
+        _write_record(image_path, {"archive_added_ns": time.time_ns()})
+    except OSError as exc:
+        GenLog.write_line("archive", f"Could not record import time for {image_path}: {exc}", level="warning")
+
+
 def copy_record(source: Path, destination: Path) -> bool:
     record = load_record(source)
     if record is None:
         return False
-    destination = Path(destination).resolve()
-    record["image_path"] = str(destination)
-    record["filename"] = destination.name
+    record["archive_added_ns"] = archive_added_ns(destination)
     _write_record(destination, record)
     return True
 
 
 def move_record(source: Path, destination: Path) -> None:
-    if copy_record(source, destination):
+    record = load_record(source) or {}
+    record["archive_added_ns"] = _added_ns(record, Path(destination).stat())
+    _write_record(destination, record)
+    if _record_path(source) != _record_path(destination):
         delete_record(source)
 
 
@@ -196,27 +263,41 @@ def delete_record(image_path: Path) -> None:
     _record_path(image_path).unlink(missing_ok=True)
 
 
-def copy_archive_records(source_images_dir: Path, target_images_dir: Path) -> int:
+def copy_archive_records(
+    source_images_dir: Path,
+    target_images_dir: Path,
+    *,
+    archive_images: Iterable[Path] = (),
+) -> int:
     source_root = Path(source_images_dir).resolve()
     target_root = Path(target_images_dir).resolve()
-    folder = _store_dir()
-    if not folder.exists():
-        return 0
-    copied = 0
-    for record_path in folder.glob("*.json"):
-        with record_path.open("r", encoding="utf-8") as stream:
-            record = json.load(stream)
-        if not isinstance(record, dict) or not isinstance(record.get("image_path"), str):
+    records: dict[Path, dict[str, object]] = {}
+    for record_path in _store_dir().glob("*.json"):
+        try:
+            with record_path.open("r", encoding="utf-8") as stream:
+                record = json.load(stream)
+        except (OSError, ValueError) as exc:
+            GenLog.write_line("archive", f"Could not read image metadata {record_path.name}: {exc}", level="warning")
             continue
-        source = Path(record["image_path"]).resolve()
+        if isinstance(record, dict) and isinstance(record.get("image_path"), str):
+            source = Path(record["image_path"]).resolve()
+            if source.is_relative_to(source_root):
+                records[source] = record
+
+    # Seed legacy images from their original Archive copy before a relocation changes its creation time.
+    for source in archive_images:
+        records.setdefault(source.resolve(), {})
+
+    copied = 0
+    for source, record in records.items():
         try:
             relative = source.relative_to(source_root)
         except ValueError:
             continue
         destination = target_root / relative
         if destination.is_file():
-            record["image_path"] = str(destination)
-            record["filename"] = destination.name
+            if source.is_file():
+                record["archive_added_ns"] = _added_ns(record, source.stat())
             _write_record(destination, record)
             copied += 1
     return copied
