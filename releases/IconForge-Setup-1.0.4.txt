@@ -1,0 +1,7 @@
+Version: 1.0.4
+Source commit: 991e858b7bac357347245944dfa71fe9151ad032
+Installer: IconForge-Setup-1.0.4.exe
+Size: 222636615 bytes
+SHA-256: 80157634555E1542F17AE25CB9CE1A7AD2221EDFBB5D225A46904D48DC8AA02F
+Signed: no
+Verification: packaged version metadata and 72 source regression tests passed
